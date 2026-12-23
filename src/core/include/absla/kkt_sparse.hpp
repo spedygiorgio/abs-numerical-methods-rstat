@@ -29,7 +29,7 @@
 namespace absla {
 
 struct ProjectedCgOptions {
-    double tol = 1e-10;           // stop when ||H (G p - g)|| <= tol * ||H g||
+    double tol = 1e-10;           // stop when ||H (G p - g)|| <= tol * max(||H g||, ||H G p0||), p0 the starting point
     std::size_t max_iter = 0;     // 0 = n (CG terminates in at most n - k steps in exact arithmetic)
     double dep_tol = 1e-10;       // redundant-constraint test of the Huang step (auto_tol allowed)
 };
@@ -81,13 +81,18 @@ inline SparseKktResult solve_kkt_projected_cg(const SparseMatrix& G, const Vecto
     // ---- step 2: projected conjugate gradients, starting from the feasible p0 ----
     Vector p = huang.x();
     Vector r = matvec(G, p);
+    // The projected residual H (G p - g) is judged against the two terms it is the difference of, H g and H G p0.
+    // H g alone is not enough: it is zero, or only rounding noise, when g is zero or a combination of the rows of C.
+    // If both are noise, p0 is already the solution: the last term is the rounding error of G p0 - g.
+    const double terms = std::max(norm(project(g)), norm(project(r)));
+    Vector size(n, 0.0);                                            // |G| |p0| + |g|
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t q = G.row_ptr[i]; q < G.row_ptr[i + 1]; ++q) size[i] += std::fabs(G.val[q] * p[G.col[q]]);
+        size[i] += std::fabs(g[i]);
+    }
+    const double stop = std::max(opt.tol * terms, 1e-15 * norm(size));
     for (std::size_t j = 0; j < n; ++j) r[j] -= g[j];               // r = G p - g
     Vector z = project(r);
-    // If g is a combination of the rows of C its projection is only rounding noise, and a stopping test relative
-    // to it could never be satisfied: the test does not go below the rounding errors of r.
-    Vector r_size(n);
-    for (std::size_t j = 0; j < n; ++j) r_size[j] = std::fabs(r[j] + g[j]) + std::fabs(g[j]);
-    const double stop = std::max(opt.tol * norm(project(g)), 1e-15 * norm(r_size));
     Vector d(n);
     for (std::size_t j = 0; j < n; ++j) d[j] = -z[j];
     double rz = dot(r, z);

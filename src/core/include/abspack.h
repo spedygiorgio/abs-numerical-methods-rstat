@@ -380,7 +380,8 @@ ABSP_API int absp_dkrylov(int method, absp_int m, absp_int n, absp_dproduct prod
  *   G is n x n sparse symmetric (both triangles are given), positive definite on the null space of C; C is
  *   k x n sparse.  Conjugate gradients projected on the constraints by Huang's method: besides G and C the
  *   memory is about 2 k n numbers.
- *   tol <= 0 means 1e-10: the projected residual relative to the projection of g.  max_iter <= 0 means n.
+ *   tol <= 0 means 1e-10: the projection of G p - g, relative to those of g and of G p at the starting point.
+ *   max_iter <= 0 means n.
  *   lambda (k elements), rank and iterations may be NULL:  G p + C' lambda = g.
  * ABSP_INCOMPATIBLE: the constraints contradict each other; p and lambda are set to NaN.
  * ABSP_NOT_POSITIVE_DEFINITE: G is not positive definite on the null space of C.

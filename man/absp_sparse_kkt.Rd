@@ -23,7 +23,8 @@ Matrix, or an ordinary one.}
 \item{C, c}{The constraints: a matrix with \code{k} rows and \code{n} columns, sparse or not, and a vector of \code{k} elements. Give
 both or neither. They may be redundant.}
 
-\item{tol}{Projected residual at which the iteration stops, relative to the projection of \code{g}.}
+\item{tol}{Projected residual at which the iteration stops, relative to the projections of \code{g} and of \verb{G x} at the
+starting point.}
 
 \item{dep_tol}{As in \code{\link[=absp_solve]{absp_solve()}}, for the constraints. The default, \code{NULL}, is \code{1e-10}.}
 

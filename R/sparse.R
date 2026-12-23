@@ -166,7 +166,8 @@ absp_krylov <- function(A, b, method, At = NULL, n = NULL, tol = 1e-8, max_iter 
 #' @param g Vector of `n` elements.
 #' @param C,c The constraints: a matrix with `k` rows and `n` columns, sparse or not, and a vector of `k` elements. Give
 #'   both or neither. They may be redundant.
-#' @param tol Projected residual at which the iteration stops, relative to the projection of `g`.
+#' @param tol Projected residual at which the iteration stops, relative to the projections of `g` and of `G x` at the
+#'   starting point.
 #' @param dep_tol As in [absp_solve()], for the constraints. The default, `NULL`, is `1e-10`.
 #' @param max_iter Largest number of iterations. The default, `NULL`, is `n`.
 #' @return A list with elements
