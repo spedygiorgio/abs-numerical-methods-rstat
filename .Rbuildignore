@@ -1,0 +1,9 @@
+^\.github$
+^\.gitignore$
+^LICENSE$
+^tools$
+^.*\.Rproj$
+^\.Rproj\.user$
+^src/.*\.(o|so|dll)$
+^doc$
+^Meta$

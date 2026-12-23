@@ -1,0 +1,7 @@
+# The compiled library (src/core/, C++17) and its bindings (bindings.c).
+# The matrix products are done by the BLAS that R itself uses; ABSP_STATIC says that the library is
+# compiled here and not linked as a DLL.
+CXX_STD = CXX17
+PKG_CPPFLAGS = -Icore/include -DABSP_STATIC -DABSPACK_HAVE_BLAS
+PKG_LIBS = $(BLAS_LIBS) $(FLIBS)
+OBJECTS = bindings.o core/src/abspack.o core/src/kernels.o core/src/blas.o

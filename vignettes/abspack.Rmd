@@ -1,0 +1,373 @@
+---
+title: "ABS methods in R: a tour by examples"
+output:
+  rmarkdown::html_vignette:
+    mathjax: null
+vignette: >
+  %\VignetteIndexEntry{ABS methods in R: a tour by examples}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+options(digits = 5)
+```
+
+The ABS methods, named after Abaffy, Broyden and Spedicato (1984), solve a linear system one equation at a time.
+After `i` steps the current point satisfies the first `i` equations, and a matrix, the *Abaffian*, describes all the
+directions in which the point can still move. A new equation shrinks this set of directions; an equation that does
+not shrink it is either redundant or in contradiction with the others.
+
+Nothing in this scheme needs a square matrix, or a full rank. The same steps therefore give rank and null space, least
+squares, constrained optimisation, systems that change with time and, with integer arithmetic, integer solutions.
+
+```{r}
+library(abspack)
+```
+
+All the functions begin with `absp_`. Most of them return a list, whose element `x` is the solution.
+
+## Systems of any shape
+
+Three equations in four unknowns; the third is the sum of the first two.
+
+```{r}
+A <- rbind(
+  c(1, 2, 0, 1),
+  c(0, 1, 1, 3),
+  c(1, 3, 1, 4)
+)
+b <- c(4, 5, 9)
+absp_solve(A, b)
+```
+
+The rank is 2 and the unknowns are 4, so there are infinitely many solutions. `absp_solve()` gives a *basic* one, with
+at least `4 - 2` zeros. `absp_minnorm()` gives the shortest:
+
+```{r}
+x <- absp_minnorm(A, b)$x
+x
+c(basic = sum(absp_solve(A, b)$x^2), shortest = sum(x^2))
+```
+
+The null space gives all the others: whatever the vector `t`, `x + Z t` is a solution.
+
+```{r}
+Z <- absp_nullspace(A)
+Z
+A %*% (x + Z %*% c(10, -3)) # still b
+```
+
+`solve()` of base R accepts only square matrices of full rank. For those it is as accurate, and faster: use
+it when you know that yours is one of them.
+
+## When there is no solution
+
+Contradictory equations are an error, with a class that `tryCatch()` recognises. The page `?absp_errors` lists the
+classes.
+
+```{r, error = TRUE}
+absp_solve(A, c(4, 5, 10))
+```
+
+```{r}
+r <- tryCatch(
+  absp_solve(A, c(4, 5, 10)),
+  absp_incompatible = function(e) absp_lstsq(A, c(4, 5, 10)) # the best fit instead
+)
+r$x
+drop(A %*% r$x) # the error is spread over the three equations
+```
+
+## Least squares
+
+`absp_lstsq()` minimises `||A x - b||`. It works on matrices, not on formulas, and does not add an intercept.
+
+```{r}
+M <- cbind(intercept = 1, speed = cars$speed)
+absp_lstsq(M, cars$dist)$x
+coef(lm(dist ~ speed, data = cars))
+```
+
+### Ill-conditioned matrices
+
+The error of the usual methods grows with the condition number of the matrix. `absp_lstsq_refined()` corrects the
+solution with residuals computed in twice the working precision. Hilbert matrices are the classical test. Here they
+are multiplied by a common multiple of the denominators, so that all the entries are integers, stored without
+rounding, and the exact solution is a vector of ones.
+
+```{r}
+largest_error <- function(x) max(abs(x - 1))
+test <- function(n, multiple) {
+  H <- multiple / outer(1:n, 1:n, function(i, j) i + j - 1)
+  b <- H %*% rep(1, n)
+  data.frame(
+    n = n,
+    condition = kappa(H, exact = TRUE),
+    solve = largest_error(solve(H, b, tol = 0)),
+    qr.solve = largest_error(qr.solve(H, b, tol = 0)),
+    refined = largest_error(absp_lstsq_refined(H, b)$x)
+  )
+}
+hilbert <- rbind(test(4, 420), test(6, 27720), test(8, 360360), test(10, 232792560))
+hilbert[-1] <- lapply(hilbert[-1], format, digits = 2, scientific = TRUE)
+knitr::kable(hilbert, align = "r")
+```
+
+The result is exact *for the numbers stored in the matrix*. If they are measurements with a few correct digits,
+`absp_lstsq()` is enough.
+
+## Equations that arrive one at a time
+
+Water enters a small network at node 1, 10 litres per second, and leaves at node 4. The pipes are
+
+```
+        a           d
+   1 ------> 2 ----------> 4
+   |         |             ^
+   | b       | c           |
+   +-------> 3 ------------+
+                    e
+```
+
+At every node what enters is equal to what leaves. A *stream* holds these equations and keeps the solution up to
+date.
+
+```{r}
+pipes <- c("a", "b", "c", "d", "e")
+flow <- absp_stream(5, "editable")
+flow$add(c(1, 1, 0, 0, 0), 10) # node 1: a + b = 10
+flow$add(c(1, 0, -1, -1, 0), 0) # node 2: a = c + d
+flow$add(c(0, 1, 1, 0, -1), 0) # node 3: b + c = e
+flow$add(c(0, 0, 0, 1, 1), 10) # node 4: d + e = 10
+```
+
+The last answer is `FALSE`: the balance of node 4 follows from the others. There are 3 independent equations for
+5 flows, so two meters are needed, but not on any two pipes. A flow is already determined when its row in the null
+space is zero:
+
+```{r}
+determined <- function(stream) setNames(rowSums(abs(stream$nullspace())) < 1e-10, pipes)
+
+flow$add(c(1, 0, 0, 0, 0), 6) # a meter on pipe a reads 6
+determined(flow)
+```
+
+Now `b` is known without measuring it, while `c`, `d` and `e` are not. A meter on `b` would be useless; one on `c`
+completes the picture.
+
+```{r}
+flow$add(c(0, 0, 1, 0, 0), 1.5) # a meter on pipe c reads 1.5
+determined(flow)
+setNames(flow$x, pipes)
+```
+
+One more meter, on `e`, disagrees: the other equations imply `e = 5.5`. The equation is refused, and the stream stays as it was.
+
+```{r}
+tryCatch(
+  flow$add(c(0, 0, 0, 0, 1), 7),
+  absp_incompatible = function(e) message("Meter e contradicts the others")
+)
+flow$rank
+```
+
+Suppose that the meter on `c` is found broken. An editable stream can forget its equation, the fifth of those accepted,
+and accept the new one.
+
+```{r}
+flow$remove(5)
+flow$add(c(0, 0, 0, 0, 1), 7)
+setNames(flow$x, pipes)
+```
+
+If 12 litres per second enter instead of 10, only the right-hand sides change:
+
+```{r}
+flow$set_rhs(c(12, 0, 0, 6, 7))
+setNames(flow$x, pipes)
+```
+
+The saving grows with the size. With 300 equations in 600 unknowns, the time of one more equation against that of a
+new solution from scratch:
+
+```{r}
+set.seed(1)
+A <- matrix(rnorm(301 * 600), 301)
+b <- rnorm(301)
+s <- absp_stream(600, "minnorm")
+for (i in 1:300) s$add(A[i, ], b[i])
+
+one_more <- system.time({
+  s$add(A[301, ], b[301])
+  x <- s$x
+})
+from_scratch <- system.time(y <- absp_minnorm(A, b)$x)
+rbind(one_more, from_scratch)[, "elapsed"]
+max(abs(x - y))
+```
+
+## Optimisation
+
+### Quadratic programming: a portfolio
+
+`absp_qp()` minimises `1/2 x'G x - g'x` (note the minus sign) with equations `A x = b` and inequalities `C x <= d`. A
+classical use is the portfolio of least variance. The data are the daily closing prices of four European stock
+indices, 1991-1998, which come with R.
+
+```{r}
+returns <- 100 * diff(log(EuStockMarkets)) # daily, per cent
+G <- cov(returns)
+average <- colMeans(returns)
+average
+```
+
+The weights sum to 1, none is negative, and the average return is at least 0.065:
+
+```{r}
+r <- absp_qp(
+  G, rep(0, 4),
+  A = rbind(rep(1, 4)), b = 1,
+  C = rbind(-diag(4), -average), d = c(rep(0, 4), -0.065)
+)
+round(r$x, 4)
+sum(r$x * average)
+r$z
+```
+
+The multipliers `z` tell which inequalities matter: they are positive only where the constraint is reached. The
+last one is the price of a higher return: how fast half the variance grows with the return required.
+
+With equality constraints only, use `absp_kkt()`: `G` need not be positive definite.
+
+### Linear programming
+
+A factory makes doors and windows, with a profit of 3 and 5 each. Three departments have 4, 12 and 18 hours; a door
+takes 1 hour of the first and 3 of the third, a window 2 of the second and 2 of the third. `absp_lp()` minimises,
+under equations and with unknowns that are not negative. So the profits change sign, and three more unknowns
+count the hours left over.
+
+```{r}
+A <- cbind(door = c(1, 0, 3), window = c(0, 2, 2), diag(3))
+r <- absp_lp(A, b = c(4, 12, 18), c = c(-3, -5, 0, 0, 0))
+round(r$x[1:2], 4)
+-r$objective
+round(-r$y, 4) # what one more hour is worth in each department
+```
+
+### Inequalities, or a proof that they have no solution
+
+`absp_feasible()` finds a point that satisfies equations and inequalities. When there is none it proves it.
+Can `x + y >= 4`, `x <= 1` and `y <= 2` hold together?
+
+```{r}
+C <- rbind(c(-1, -1), c(1, 0), c(0, 1))
+d <- c(-4, 1, 2)
+proof <- tryCatch(absp_feasible(C = C, d = d), absp_incompatible = function(e) e$result)
+proof$z
+```
+
+These are weights for the three inequalities, written as `C x <= d`. Their weighted sum has zero on the left and
+a negative number on the right, `0 <= -1`:
+
+```{r}
+drop(proof$z %*% C)
+sum(proof$z * d)
+```
+
+## Measurements with errors
+
+The three angles of a triangle are measured, the third with a less precise instrument. The sum should be 180 degrees
+and is not:
+
+```{r}
+angles <- c(alpha = 52.3, beta = 61.1, gamma = 67.8)
+variance <- diag(c(0.1, 0.1, 0.4)^2)
+sum(angles)
+```
+
+`absp_stochastic(conditional = TRUE)` takes a normal law and conditions it on a system of equations. It moves the third
+angle, the least certain, more than the others.
+
+```{r}
+r <- absp_stochastic(
+  cbind(alpha = 1, beta = 1, gamma = 1), 180,
+  x_mean = angles, x_cov = variance, conditional = TRUE
+)
+r$x
+sum(r$x)
+rbind(before = sqrt(diag(variance)), after = sqrt(diag(r$cov))) # standard deviations
+```
+
+Without `conditional`, the same function gives mean and covariance of the solution of `A x = b` when `b` is random.
+
+## Integer solutions
+
+`absp_isolve()` finds all the integer solutions of a system, with exact arithmetic.
+
+**Shopping.** With exactly 100 euros, how many books at 7 euros and at 11 euros can be bought?
+
+```{r}
+r <- absp_isolve(cbind(cheap = 7, dear = 11), 100)
+r
+```
+
+All the integer solutions are `x + nullspace * q`, with `q` integer. Those that are not negative:
+
+```{r}
+solutions <- r$x + r$nullspace %*% rbind(-20:20)
+solutions[, colSums(solutions < 0) == 0, drop = FALSE]
+```
+
+**Chemistry.** Propane burns: C~3~H~8~ + O~2~ gives CO~2~ + H~2~O. To balance the reaction, count the atoms of each
+element, with a minus sign on the right-hand side of the reaction, and look for the integer vectors that give zero.
+
+```{r}
+atoms <- rbind(
+  C = c(propane = 3, oxygen = 0, dioxide = -1, water = 0),
+  H = c(8, 0, 0, -2),
+  O = c(0, 2, -2, -1)
+)
+balance <- absp_isolve(atoms, c(0, 0, 0))$nullspace
+abs(balance) # all the coefficients have the same sign
+```
+
+One molecule of propane needs five of oxygen and gives three of carbon dioxide and four of water. The null space
+has one column, so there is no other way, except multiples.
+
+**No integer solution** is an error of its own, different from a contradiction:
+
+```{r, error = TRUE}
+absp_isolve(cbind(6, 10), 3) # an even number is never 3
+```
+
+**Large numbers.** Exact results can be much larger than the data. When a number exceeds `2^53`, the largest size at
+which R represents every integer, the results are texts with all the digits, and `gmp::as.bigz()` turns them into
+numbers.
+
+```{r}
+set.seed(4)
+h <- absp_hermite(matrix(sample(-99:99, 144, TRUE), 12))
+h$L[12, 12]
+```
+
+## Tolerances
+
+Rounding errors make "redundant" a matter of measure. An equation counts as redundant when its new part is below
+`dep_tol = 1e-11` times its norm (`1e-10` in `absp_stream()`, `absp_stochastic()`, `absp_qp()` and
+`absp_feasible()`). If you know that a very ill-conditioned matrix has full rank, pass a smaller value, and look at the
+`rank` in the result.
+
+```{r}
+A <- rbind(c(1, 1), c(1, 1 + 1e-12)) # two rows that differ in the twelfth decimal
+c(default = absp_rank(A), smaller = absp_rank(A, dep_tol = 1e-14))
+```
+
+## References
+
+Abaffy, J., Broyden, C. G., Spedicato, E. (1984). A class of direct methods for linear systems. *Numerische Mathematik*
+45, 361-376. <https://doi.org/10.1007/BF01391414>
+
+The C++ library inside this package, with the description of the algorithms:
+<https://github.com/spedygiorgio/abs-numerical-methods-core>

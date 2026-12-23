@@ -1,0 +1,6 @@
+abspack for R - ABS (Abaffy-Broyden-Spedicato) numerical methods
+Copyright 2026 Giorgio Alfredo Spedicato
+https://github.com/spedygiorgio/abs-numerical-methods-rstat
+
+It contains, in src/core/, files of absla / ABSPACK 2 by the same author, under the same licence (Apache 2.0):
+https://github.com/spedygiorgio/abs-numerical-methods-core

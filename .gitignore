@@ -1,0 +1,10 @@
+*.o
+*.so
+*.dll
+*.tar.gz
+*.Rcheck/
+.Rproj.user/
+.Rhistory
+.RData
+/doc/
+/Meta/

@@ -1,0 +1,20 @@
+bibentry(
+  "Manual",
+  title = "ABSPACK: ABS (Abaffy-Broyden-Spedicato) numerical methods",
+  author = person("Giorgio Alfredo", "Spedicato", comment = c(ORCID = "0000-0002-0315-8888")),
+  year = "2026",
+  doi = "10.5281/zenodo.25554865",
+  url = "https://github.com/spedygiorgio/abs-numerical-methods-core"
+)
+
+bibentry(
+  "Article",
+  header = "For the methods:",
+  title = "A class of direct methods for linear systems",
+  author = c(person("J\u00f3zsef", "Abaffy"), person("Charles G.", "Broyden"), person("Emilio", "Spedicato")),
+  journal = "Numerische Mathematik",
+  volume = "45",
+  pages = "361--376",
+  year = "1984",
+  doi = "10.1007/BF01391414"
+)
