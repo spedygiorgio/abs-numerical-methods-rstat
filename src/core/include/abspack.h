@@ -16,7 +16,7 @@
  *                 dep_tol  an equation counts as dependent on the previous ones when its new part is
  *                          smaller than dep_tol times its norm.  Default 1e-11, and 1e-10 in the
  *                          functions that must take the equations in the order given (streams,
- *                          absp_dstochastic, absp_dqp, absp_dfeasible).  Smaller values
+ *                          absp_dstochastic, absp_dqp, absp_dfeasible, absp_dsparse_*).  Smaller values
  *                          suit matrices known to have full rank with a condition number above 1e12;
  *                          on the others rounding errors may then be taken for new equations.
  *                 res_tol  a dependent equation a'x = beta counts as satisfied when
@@ -29,6 +29,15 @@
  *                       array containing NaN or infinity.  The outputs are not touched.
  *                 > 0   the computation ran, but the PROBLEM has a peculiarity (enum below)
  *                 <= -1000  the library could not do its work (enum below)
+ *   Sparse      a sparse m x n matrix is given BY ROWS (CSR) with three arrays, counting from 0:
+ *   matrices      row_ptr  m+1 elements: the entries of row i are those from row_ptr[i] to row_ptr[i+1] - 1
+ *                 col      column of each entry, in any order inside a row
+ *                 val      value of each entry; entries with the same row and column are ADDED
+ *               col and val may be NULL if there are no entries.  Since 2.2.0.
+ *   Callbacks   some functions call back a function of the caller, always from the calling thread, with the
+ *               pointer `data` unchanged.  It returns 0, or another number to stop: the library then
+ *               releases its memory and returns ABSP_STOPPED.  It must not leave with longjmp or with a
+ *               C++ exception, and must not keep the pointers it receives.  It may call the library.
  *   Threads     all functions can be called from several threads at the same time; one stream handle
  *               must be used by one thread at a time.
  */
@@ -38,7 +47,7 @@
 #include <stdint.h>
 
 #define ABSP_VERSION_MAJOR 2
-#define ABSP_VERSION_MINOR 1
+#define ABSP_VERSION_MINOR 2
 #define ABSP_VERSION_PATCH 0
 
 /* ABSP_STATIC must be defined by programs that link the static library on Windows (CMake does it). */
@@ -69,9 +78,11 @@ enum {
     ABSP_SINGULAR = 2,       /* the minimiser does not exist or is not unique (absp_dkkt) */
     ABSP_NOT_CONVERGED = 3,  /* the iteration stopped before reaching the tolerance */
     /* since 2.1.0 */
-    ABSP_NOT_POSITIVE_DEFINITE = 4,  /* the matrix G is not positive definite (absp_dqp) */
+    ABSP_NOT_POSITIVE_DEFINITE = 4,  /* the matrix is not positive definite */
     ABSP_NO_INTEGER_SOLUTION = 5,    /* there are real solutions, but no integer one (absp_isolve) */
     ABSP_TOO_LARGE = 6,              /* a result does not fit in 64 bits (absp_integers_get) */
+    /* since 2.2.0 */
+    ABSP_STOPPED = 7,                /* a function supplied by the caller asked to stop */
     ABSP_NO_MEMORY = -1000,
     ABSP_INTERNAL = -1001    /* unexpected failure, please report it */
 };
@@ -291,6 +302,165 @@ ABSP_API int absp_dstream_set_rhs(absp_dstream *stream, const double *b);
 
 /* Release the stream.  NULL is accepted. */
 ABSP_API void absp_dstream_free(absp_dstream *stream);
+
+/* ---- sparse matrices and iterative methods ---------------------------------------------------- */
+
+/* All of this section: since 2.2.0.  How sparse matrices are given is explained at the top of the file. */
+
+/* Choice of the pivot in absp_dsparse_solve.  The values never change. */
+enum {
+    ABSP_PIVOT_SPARSE = 0,   /* recommended: few non-zeros, among the pivots not too small (Markowitz) */
+    ABSP_PIVOT_LARGEST = 1   /* the largest: more memory, the smallest rounding errors */
+};
+
+/* Solve A x = b, with A sparse, m x n, of ANY shape and rank, by the implicit LX algorithm.  As in
+ * absp_dsolve, x is a basic solution.  The equations are taken in the order given (dep_tol: 1e-10).
+ *   The memory needed is that of the null space of the equations processed so far: small for a band of
+ *   equations in their natural order, up to that of a dense n x n matrix in the worst case.  For large square
+ *   systems a sparse LU factorisation is much faster.
+ *   The solution is checked in all the equations.  If the check fails with ABSP_PIVOT_SPARSE, the computation
+ *   is repeated with ABSP_PIVOT_LARGEST.
+ *   entries (may be NULL) receives the largest number of entries stored, a measure of the memory used.
+ * ABSP_INCOMPATIBLE: the equations contradict each other; x is set to NaN.
+ * ABSP_NOT_CONVERGED: rounding errors were too large, x does not satisfy all the equations. */
+ABSP_API int absp_dsparse_solve(absp_int m, absp_int n,
+                                const absp_int *row_ptr, const absp_int *col, const double *val,
+                                const double *b, int pivoting, double dep_tol, double res_tol,
+                                double *x, absp_int *rank, absp_int *entries);
+
+/* The iterative methods.  Those called ABS are the same methods written as members of the ABS class: equal in
+ * exact arithmetic, they lose less accuracy on ill-conditioned problems, because every new direction is
+ * corrected against all the previous ones; for this they store 2 vectors per iteration (ABS_CRAIG 4).
+ * "Products" are those with A or A' in one iteration.  The values never change. */
+enum {
+    ABSP_CG = 0,         /* A symmetric positive definite; 1 product */
+    ABSP_GMRES = 1,      /* A square; 1 product, 1 vector stored per iteration */
+    ABSP_LSQR = 2,       /* any shape, least squares; 2 products */
+    ABSP_CRAIG = 3,      /* any shape, compatible system, minimum norm; 2 products */
+    ABSP_ABS_CG = 4,     /* as ABSP_CG; 1 product */
+    ABSP_ABS_GMRES = 5,  /* as ABSP_GMRES; 2 products */
+    ABSP_ABS_LSQR = 6,   /* as ABSP_LSQR; 3 products */
+    ABSP_ABS_CRAIG = 7   /* as ABSP_CRAIG; 3 products */
+};
+
+/* Solve A x = b, or minimise ||A x - b|| with the two LSQR, by an iterative method started from x = 0.
+ *   The measure of the error is ||b - A x|| / ||b||, and ||A'(b - A x)|| / ||A'b|| for the two LSQR.
+ *   tol       the iteration stops when the measure is <= tol.  tol <= 0 means 1e-8.  The two LSQR also stop
+ *             when ||b - A x|| <= tol ||b||.
+ *   max_iter  <= 0 means 2 n, and 2 max(m, n) for the two CRAIG.
+ *   restart   GMRES and the ABS methods: number of iterations after which the stored vectors are forgotten,
+ *             which limits the memory and may slow down or prevent the convergence; <= 0 means never.
+ *             ABSP_LSQR ignores it.  ABSP_CG and ABSP_CRAIG store no vectors if it is 0; if it is k > 0 they
+ *             correct each residual against the latest k ones, if it is negative against all of them.
+ *   residual  (may be NULL) receives the measure, computed again from x at the end.  It decides the status:
+ *             rounding errors can make the method believe that it has converged when it has not.
+ *   history   (may be NULL; otherwise max_iter > 0 is required, and there must be room for max_iter + 1
+ *             numbers) receives the measure as seen by the method, at the start and after each iteration.
+ *   iterations (may be NULL) = iterations performed.
+ * ABSP_NOT_CONVERGED: x is the last point, or, with the ABS methods, the one with the smallest measure.
+ * ABSP_NOT_POSITIVE_DEFINITE: ABSP_CG found a p with p'A p <= 0; x is the last point.
+ * The symmetry of A is not checked. */
+ABSP_API int absp_dsparse_krylov(int method, absp_int m, absp_int n,
+                                 const absp_int *row_ptr, const absp_int *col, const double *val,
+                                 const double *b, double tol, absp_int max_iter, absp_int restart,
+                                 double *x, absp_int *iterations, double *residual, double *history);
+
+/* Computes y = A x if transposed = 0, y = A'x if transposed = 1.  All the elements of y must be written. */
+typedef int (*absp_dproduct)(int transposed, const double *x, double *y, void *data);
+
+/* As absp_dsparse_krylov, for a matrix known only through its products.  The transposed product is never
+ * asked for by ABSP_CG, ABSP_GMRES and ABSP_ABS_CG.
+ * ABSP_STOPPED: `product` returned a number different from 0; x is not meaningful. */
+ABSP_API int absp_dkrylov(int method, absp_int m, absp_int n, absp_dproduct product, void *data,
+                          const double *b, double tol, absp_int max_iter, absp_int restart,
+                          double *x, absp_int *iterations, double *residual, double *history);
+
+/* Quadratic programming with FEW equality constraints and many unknowns:
+ *        minimise 1/2 p'G p - g'p   subject to   C p = c        (note the minus sign, as in absp_dkkt)
+ *   G is n x n sparse symmetric (both triangles are given), positive definite on the null space of C; C is
+ *   k x n sparse.  Conjugate gradients projected on the constraints by Huang's method: besides G and C the
+ *   memory is about 2 k n numbers.
+ *   tol <= 0 means 1e-10: the projected residual relative to the projection of g.  max_iter <= 0 means n.
+ *   lambda (k elements), rank and iterations may be NULL:  G p + C' lambda = g.
+ * ABSP_INCOMPATIBLE: the constraints contradict each other; p and lambda are set to NaN.
+ * ABSP_NOT_POSITIVE_DEFINITE: G is not positive definite on the null space of C.
+ * ABSP_NOT_CONVERGED: in these last two cases p is the last point, and satisfies the constraints. */
+ABSP_API int absp_dsparse_kkt(absp_int n, absp_int k,
+                              const absp_int *G_row_ptr, const absp_int *G_col, const double *G_val,
+                              const double *g,
+                              const absp_int *C_row_ptr, const absp_int *C_col, const double *C_val,
+                              const double *c, double tol, double dep_tol, absp_int max_iter,
+                              double *p, double *lambda, absp_int *rank, absp_int *iterations);
+
+/* ---- nonlinear problems ------------------------------------------------------------------------ */
+
+/* All of this section: since 2.2.0. */
+
+/* Methods for F(x) = 0.  The values never change. */
+enum {
+    ABSP_NL_IMPLICIT_LU = 0,   /* nonlinear implicit LU (Brown's method) */
+    ABSP_NL_HUANG = 1,         /* nonlinear Huang, by an orthonormal basis (Brent's method) */
+    ABSP_NL_NEWTON = 2,        /* Newton, for comparison */
+    ABSP_NL_QUASI_NEWTON = 3   /* quasi-Newton ABS (Huang): one Jacobian at the start, then corrections */
+};
+
+/* The equations, or their derivatives.
+ *   i >= 0   (from 0) write into `out` the number f_i(x), or the n derivatives of f_i
+ *   i = -1   write the n numbers F(x), or the n x n Jacobian by columns: out[i + j*n] = df_i / dx_j
+ * Each function is called in only one of the two ways, see absp_dnonlinear.  x has n elements.  A point where
+ * the function is not defined can be answered with NaN: the methods with safeguards then shorten the step. */
+typedef int (*absp_dequations)(absp_int i, const double *x, double *out, void *data);
+
+/* Solve F(x) = 0, n equations in n unknowns, starting from x0, by the nonlinear ABS methods: they treat one
+ * equation at a time, each at the point that already satisfies the previous ones.
+ *   whole      0: f and jacobian are called with i >= 0, one equation at a time.
+ *              1: they are called with i = -1.  Simpler, but the whole F is computed even when one equation is
+ *                 needed.  The latest values are remembered, so that no point is computed twice in a row.
+ *   jacobian   may be NULL: derivatives by differences.  ABSP_NL_IMPLICIT_LU and ABSP_NL_HUANG need half of
+ *              the differences of Newton's method when f is called one equation at a time.
+ *   safeguards 1 (recommended): the equations are ordered by nonlinearity and the steps are shortened so
+ *              that ||F|| decreases; for ABSP_NL_QUASI_NEWTON, the Jacobian is computed again when ||F|| grows.
+ *              0: the method as published, fast near a solution and unpredictable far from it.
+ *   tol        solved when max |f_i(x)| <= tol.  tol <= 0 means 1e-10.  It is an ABSOLUTE value: write the
+ *              equations in units that make it sensible.
+ *   max_iter   <= 0 means 100.
+ *   x          receives the best point found.  x and x0 may be the same array.
+ *   fnorm      (may be NULL) receives max |f_i(x)|;  iterations and evaluations (calls of f) may be NULL.
+ * ABSP_NOT_CONVERGED: no solution found from x0; absp_last_error() says why.  Try another x0.
+ * ABSP_STOPPED: a callback asked to stop; x, fnorm, iterations and evaluations are not written. */
+ABSP_API int absp_dnonlinear(int method, absp_int n, int whole,
+                             absp_dequations f, absp_dequations jacobian, void *data,
+                             const double *x0, int safeguards, double tol, absp_int max_iter,
+                             double *x, double *fnorm, absp_int *iterations, absp_int *evaluations);
+
+/* Methods for nonlinear least squares.  They differ in the point where the derivatives are taken.  The values
+ * never change. */
+enum {
+    ABSP_NLS_PREDICTED = 0,   /* ABS: column j of the Jacobian at the point reached after j steps */
+    ABSP_NLS_REFRESHED = 1,   /* ABS, with one more derivative and value of f per step: more robust local
+                                 convergence when the residuals are large */
+    ABSP_NLS_GAUSS_NEWTON = 2 /* the whole Jacobian at one point (Levenberg-Marquardt), for comparison */
+};
+
+/* d = NULL: write the m numbers f(x) into out.  Otherwise: write the m numbers J(x) d, J the Jacobian. */
+typedef int (*absp_dresiduals)(const double *x, const double *d, double *out, void *data);
+
+/* Minimise ||f(x)||^2, m functions of n unknowns, starting from x0, by the orthogonally scaled ABS methods with
+ * Levenberg-Marquardt damping.
+ *   derivatives  1: the callback is called with d too.  0: never, derivatives by differences.
+ *   tol          stationary when the cosine of the angle between f and each direction tried is <= tol.
+ *                tol <= 0 means 1e-10.  The iteration also ends well when f'f cannot decrease any more in
+ *                double precision.
+ *   max_iter     <= 0 means 200.
+ *   x            receives the best point found.  x and x0 may be the same array.
+ *   sum_squares  (may be NULL) receives f(x)'f(x);  iterations and evaluations (calls of the callback with
+ *                d = NULL) may be NULL.
+ * The point found is stationary, usually a LOCAL minimum.
+ * ABSP_NOT_CONVERGED, ABSP_STOPPED: as in absp_dnonlinear. */
+ABSP_API int absp_dnonlinear_lstsq(int method, absp_int m, absp_int n,
+                                   absp_dresiduals f, int derivatives, void *data,
+                                   const double *x0, double tol, absp_int max_iter,
+                                   double *x, double *sum_squares, absp_int *iterations, absp_int *evaluations);
 
 /* ---- integer systems, exact ----------------------------------------------------------------- */
 

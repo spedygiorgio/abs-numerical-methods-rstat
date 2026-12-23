@@ -13,6 +13,11 @@
 #' | [absp_feasible()] | a point that satisfies equations and inequalities, or a proof that none exists |
 #' | [absp_lp()] | linear programming |
 #' | [absp_stochastic()] | the law of the solution of a system with a random right-hand side |
+#' | [absp_sparse_solve()] | `A x = b` for a sparse matrix of any shape and rank |
+#' | [absp_krylov()] | iterative methods: CG, GMRES, LSQR, Craig and their ABS forms |
+#' | [absp_sparse_kkt()] | sparse quadratic programming with few equality constraints |
+#' | [absp_nonlinear()] | systems of nonlinear equations |
+#' | [absp_nonlinear_lstsq()] | nonlinear least squares |
 #' | [absp_isolve()] | all the integer solutions of `A x = b`, exact |
 #' | [absp_hermite()] | Hermite normal form of an integer matrix, exact |
 #' | [absp_stream()] | equations that arrive one at a time, and can be removed or changed |
@@ -28,6 +33,7 @@
 #' *Numerische Mathematik* 45, 361-376. \doi{10.1007/BF01391414}
 #'
 #' @useDynLib abspack, .registration = TRUE
+#' @importFrom methods as
 #' @keywords internal
 "_PACKAGE"
 

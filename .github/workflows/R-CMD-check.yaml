@@ -191,7 +191,10 @@ jobs:
 
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
-          extra-packages: any::rcmdcheck
+          # The current Matrix needs R 4.4: with an older R, use the one that comes with it.
+          extra-packages: |
+            any::rcmdcheck
+            Matrix=?ignore-before-r=4.4.0
           needs: check
           cache: true
 

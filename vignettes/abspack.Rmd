@@ -302,6 +302,46 @@ rbind(before = sqrt(diag(variance)), after = sqrt(diag(r$cov))) # standard devia
 
 Without `conditional`, the same function gives mean and covariance of the solution of `A x = b` when `b` is random.
 
+## Nonlinear equations
+
+`absp_nonlinear()` needs a function that returns the values of the equations, zero at the solution, and a starting point.
+Where do two circles meet, one of radius 5 around the origin and one of radius 4 around `(6, 0)`?
+
+```{r}
+circles <- function(p) c(sum(p^2) - 25, (p[["x"]] - 6)^2 + p[["y"]]^2 - 16)
+absp_nonlinear(circles, c(x = 3, y = 1))$x
+absp_nonlinear(circles, c(x = 3, y = -1))$x # another start, the other solution
+```
+
+With more data than unknowns, `absp_nonlinear_lstsq()` looks for the best fit. The speed of an enzymatic reaction
+depends on the concentration according to the law of Michaelis and Menten, `Vm * conc / (K + conc)`; the data come
+with R.
+
+```{r}
+treated <- subset(Puromycin, state == "treated")
+misfit <- function(p) with(treated, p[["Vm"]] * conc / (p[["K"]] + conc) - rate)
+absp_nonlinear_lstsq(misfit, c(Vm = 200, K = 0.05))$x
+coef(nls(rate ~ Vm * conc / (K + conc), data = treated, start = c(Vm = 200, K = 0.05)))
+```
+
+## Large systems
+
+When most of the numbers of a matrix are zero, `absp_sparse_solve()` and `absp_sparse_kkt()` store only the others. They
+accept the matrices of the package Matrix.
+
+`absp_krylov()` goes further: it needs only the products of the matrix and a vector, which a function can compute.
+A bar is kept at temperature zero at both ends and heated evenly; in 200 points of the bar, each temperature exceeds the average of its two
+neighbours by the same amount.
+
+```{r}
+bar <- function(x) 2 * x - c(0, x[-length(x)]) - c(x[-1], 0)
+heat <- rep(1e-4, 200)
+r <- absp_krylov(bar, heat, "cg")
+r$iterations
+range(r$x)
+max(abs(bar(r$x) - heat))
+```
+
 ## Integer solutions
 
 `absp_isolve()` finds all the integer solutions of a system, with exact arithmetic.

@@ -1,8 +1,8 @@
 # abspack
 
 The **ABS (Abaffy-Broyden-Spedicato) methods** for R: linear systems of any shape and rank, least squares, null spaces,
-quadratic and linear programming, linear inequalities, integer systems, and systems whose equations arrive one at a time
-and can change. The package contains the compiled library ABSPACK 2, calls it through its C interface, and depends on no
+sparse and iterative methods, nonlinear equations, quadratic and linear programming, linear inequalities, integer systems,
+and systems whose equations arrive one at a time and can change. The package contains the compiled library ABSPACK 2, calls it through its C interface, and depends on no
 other package.
 
 ```r
@@ -27,6 +27,9 @@ absp_qp(diag(2), c(2, 1), C = rbind(c(1, 1)), d = 1)$x   # (1, 0)
 
 # All the integer solutions of 6 x + 10 y = 4
 absp_isolve(rbind(c(6, 10)), 4)                     # x + nullspace %*% q for every integer q
+
+# Nonlinear equations: x^2 + y^2 = 5, x y = 2, starting from (3, 0.5)
+absp_nonlinear(function(x) c(x[1]^2 + x[2]^2 - 5, x[1] * x[2] - 2), c(3, 0.5))$x    # (2, 1)
 ```
 
 The vignette, `vignette("abspack")`, is a tour by examples: a water network with meters, a portfolio, the angles of a
@@ -58,6 +61,11 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 | `absp_feasible(A, b, C, d)` | a point with `A x = b`, `C x <= d`, or a proof that none exists | a vector |
 | `absp_lp(A, b, c, upper)` | minimise `c'x` with `A x = b`, `0 <= x <= upper` | `x, y, objective, iterations` |
 | `absp_stochastic(A, b, b_cov)` | mean and covariance of the solution when `b` is random; also conditioning of a normal law on `A x = b` | `x, cov, G, rank` |
+| `absp_sparse_solve(A, b)` | `A x = b`, sparse `A` (package Matrix) of any shape and rank | `x, rank` |
+| `absp_krylov(A, b, method)` | iterative: `"cg"`, `"gmres"`, `"lsqr"`, `"craig"` and the ABS forms `"abs-cg"`...; `A` may be a function | `x, iterations, residual, history` |
+| `absp_sparse_kkt(G, g, C, c)` | as `absp_kkt`, for sparse matrices and few constraints | `x, multipliers, rank, iterations` |
+| `absp_nonlinear(f, x0, jacobian)` | `f(x) = 0`, n equations in n unknowns; derivatives optional | `x, residual, iterations, evaluations` |
+| `absp_nonlinear_lstsq(f, x0, jacobian)` | minimise the sum of the squares of `f(x)` | `x, sum_squares, iterations, evaluations` |
 | `absp_isolve(A, b)` | all the integer solutions of `A x = b`, exact | `x, nullspace, rank` |
 | `absp_hermite(A)` | Hermite normal form `A U = [L 0]`, exact | `L, U, rank, pivot_rows` |
 | `absp_stream(n, kind)` | equations one at a time: `$add(a, beta)`, `$x`, `$rank`, `$nullspace()` | |
@@ -68,6 +76,7 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 
 * the functions have the prefix `absp_`, because `solve` and `rank` would hide those of base R;
 * equations and rows are counted from 1;
+* in `absp_krylov()` an operator is given by two functions, `A` and `At`, instead of an object;
 * the exceptions are errors with a class, such as `absp_incompatible`, for `tryCatch()`: see `?absp_errors`;
 * integers too large for R are texts with all the digits, which `gmp::as.bigz()` turns into numbers.
 
@@ -86,10 +95,10 @@ The C++ library is in another repository,
 [abs-numerical-methods-core](https://github.com/spedygiorgio/abs-numerical-methods-core), which also explains the methods.
 Here `src/core/` is a copy of the files needed, taken at the commit written in `src/core/COMMIT`. It is a copy, and not a
 git submodule as in the Python package, because `install_github()` leaves submodules out. Do not change it by hand. To move to a newer
-version, for example 2.1.0 once it is released:
+version, for example 2.2.0 once it is released:
 
 ```
-tools/update_core.sh ../abs-numerical-methods-core 2.1.0
+tools/update_core.sh ../abs-numerical-methods-core 2.2.0
 ```
 
 The calls to the library are in `src/bindings.c`; checks of the arguments, errors and documentation are in `R/`. After changing the comments
