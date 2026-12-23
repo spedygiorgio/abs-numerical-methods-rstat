@@ -60,6 +60,57 @@ as_constraints <- function(M, v, n, names) {
   list(M, as_real_vector(v, names[2], nrow(M)))
 }
 
+# Matrix as the C code wants it when it is sparse: a list with the size and the nonzero numbers, row by row.
+# `col` counts from 0; the numbers of row i are those from row_ptr[i] + 1 to row_ptr[i + 1].
+as_rows <- function(x, name) {
+  if (isS4(x) && inherits(x, "Matrix")) { # of the package Matrix, which has loaded it if such an object exists
+    if (!requireNamespace("Matrix", quietly = TRUE)) wrong("%s needs the package Matrix", name)
+    # One property at a time, as the documentation of Matrix asks: compressed, of numbers, without implicit
+    # entries (the other half of a symmetric matrix, a unit diagonal), by rows.
+    for (kind in c("CsparseMatrix", "dMatrix", "generalMatrix", "RsparseMatrix")) x <- as(x, kind)
+    return(list(
+      m = x@Dim[1], n = x@Dim[2], row_ptr = x@p, col = x@j, val = as_reals(x@x, name), names = x@Dimnames[[2]]
+    ))
+  }
+  unknowns <- colnames(x)
+  x <- as_real_matrix(x, name)
+  n <- ncol(x)
+  by_rows <- t(x)
+  k <- which(by_rows != 0) - 1L
+  list(
+    m = nrow(x), n = n, row_ptr = c(0L, cumsum(tabulate(k %/% n + 1L, nrow(x)))), col = as.integer(k %% n),
+    val = by_rows[k + 1L], names = unknowns
+  )
+}
+
+# The number that the C library uses for a name; `names` are in the order of the library, which counts from 0.
+as_choice <- function(x, names, what) {
+  number <- if (is.character(x) && length(x) == 1L) match(x, names) else NA
+  if (is.na(number)) wrong("%s must be one of %s", what, paste0("\"", names, "\"", collapse = ", "))
+  number - 1L
+}
+
+as_flag <- function(x, name) {
+  if (!is.logical(x) || length(x) != 1L || is.na(x)) wrong("%s must be TRUE or FALSE", name)
+  x
+}
+
+# What a function of the user returned: `size` numbers.  NA, NaN and infinity are allowed: "not defined here".
+as_values <- function(x, name, size) {
+  if (!is.numeric(x) && !is.logical(x)) wrong("%s must return real numbers, not %s", name, kind_of(x))
+  if (length(x) != size) wrong("%s must return %d numbers, not %d", name, size, length(x))
+  as.double(x)
+}
+
+# The same for a matrix of derivatives, one row per equation.
+as_derivatives <- function(x, name, rows, columns) {
+  if (isS4(x)) x <- as.matrix(x)
+  if (!identical(as.integer(dim(x)), c(as.integer(rows), as.integer(columns)))) {
+    wrong("%s must return a matrix with %d rows and %d columns", name, rows, columns)
+  }
+  as_values(x, name, rows * columns)
+}
+
 is_number <- function(x) is.numeric(x) && length(x) == 1L && !is.na(x)
 
 # NULL is the default of the library, which in C is asked for with a negative number.

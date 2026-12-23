@@ -19,6 +19,11 @@
    \code{\link[=absp_feasible]{absp_feasible()}} \tab a point that satisfies equations and inequalities, or a proof that none exists \cr
    \code{\link[=absp_lp]{absp_lp()}} \tab linear programming \cr
    \code{\link[=absp_stochastic]{absp_stochastic()}} \tab the law of the solution of a system with a random right-hand side \cr
+   \code{\link[=absp_sparse_solve]{absp_sparse_solve()}} \tab \verb{A x = b} for a sparse matrix of any shape and rank \cr
+   \code{\link[=absp_krylov]{absp_krylov()}} \tab iterative methods: CG, GMRES, LSQR, Craig and their ABS forms \cr
+   \code{\link[=absp_sparse_kkt]{absp_sparse_kkt()}} \tab sparse quadratic programming with few equality constraints \cr
+   \code{\link[=absp_nonlinear]{absp_nonlinear()}} \tab systems of nonlinear equations \cr
+   \code{\link[=absp_nonlinear_lstsq]{absp_nonlinear_lstsq()}} \tab nonlinear least squares \cr
    \code{\link[=absp_isolve]{absp_isolve()}} \tab all the integer solutions of \verb{A x = b}, exact \cr
    \code{\link[=absp_hermite]{absp_hermite()}} \tab Hermite normal form of an integer matrix, exact \cr
    \code{\link[=absp_stream]{absp_stream()}} \tab equations that arrive one at a time, and can be removed or changed \cr

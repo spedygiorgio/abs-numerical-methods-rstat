@@ -7,10 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <exception>
 #include <limits>
 #include <memory>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,10 +22,17 @@
 #include "absla/quadratic_programming.hpp"
 #include "absla/stochastic.hpp"
 #include "absla/subclasses.hpp"
+#include "interface.hpp"
 #include "kernels.hpp"
 
 using abspack::Array;
 using abspack::Int;
+using namespace abspack::c_api;
+
+std::string& abspack::c_api::last_error() {
+    thread_local std::string text;
+    return text;
+}
 
 struct absp_dstream {
     Int n = 0;
@@ -42,71 +47,6 @@ struct absp_integers {
 };
 
 namespace {
-
-thread_local std::string last_error;
-
-// Thrown by the checks below, turned into the status -position by guarded().
-struct BadArgument {
-    int position;
-    const char* what;
-};
-
-// A positive status with a message more precise than absp_status_string().
-struct Problem {
-    int status;
-    std::string message;
-};
-
-void require(bool ok, int position, const char* what) {
-    if (!ok) throw BadArgument{position, what};
-}
-
-// Checks an input matrix: not NULL unless empty, finite entries.
-void check_input(const double* A, Int m, Int n, Int lda, int position, const char* what) {
-    if (m == 0 || n == 0) return;
-    require(A != nullptr, position, what);
-    for (Int j = 0; j < n; ++j)
-        for (Int i = 0; i < m; ++i) require(std::isfinite(A[i + j * lda]), position, what);
-}
-void check_output(const double* A, Int m, Int n, int position, const char* what) {
-    require(A != nullptr || m == 0 || n == 0, position, what);
-}
-void check_ld(Int ld, Int rows, int position, const char* what) {
-    require(ld >= std::max<Int>(1, rows), position, what);
-}
-
-int report(int status) {
-    last_error = absp_status_string(status);
-    return status;
-}
-
-// Runs `body` (which returns a status) and translates every exception.
-template <class Body>
-int guarded(Body&& body) noexcept {
-    try {
-        try {
-            const int status = body();
-            return status == ABSP_OK ? status : report(status);
-        } catch (const BadArgument& e) {
-            last_error = "argument " + std::to_string(e.position) + " is invalid: " + e.what;
-            return -e.position;
-        } catch (const Problem& e) {
-            last_error = e.message;
-            return e.status;
-        } catch (const std::bad_alloc&) {
-            return report(ABSP_NO_MEMORY);
-        } catch (const std::length_error&) {           // a std::vector longer than max_size()
-            return report(ABSP_NO_MEMORY);
-        } catch (const std::exception& e) {
-            last_error = std::string("internal error: ") + e.what();
-            return ABSP_INTERNAL;
-        } catch (...) {
-            return report(ABSP_INTERNAL);
-        }
-    } catch (...) {                                    // no memory left even for the message
-        return ABSP_NO_MEMORY;
-    }
-}
 
 // The arguments shared by absp_dsolve, absp_dminnorm and absp_dlstsq have the same positions.
 void check_system(Int m, Int n, Int nrhs, const double* A, Int lda, const double* B, Int ldb, double dep_tol) {
@@ -143,14 +83,6 @@ void check_constraints(Int n, Int m, Int k, const double* A, Int lda, const doub
     check_input(d, k, 1, k, first + 5, "d is NULL or contains NaN or infinity");
     require(!std::isnan(tol), first + 6, "tol is NaN");
     require(!std::isnan(dep_tol), first + 7, "dep_tol is NaN");
-}
-// Default dependence test of the functions that take the equations in the order given: streams, random
-// right-hand sides and active-set methods.  They cannot postpone an equation, as implicit_lx and huang_factor
-// do (kernels.cpp), so their rounding errors are larger and the test must be less strict.
-double one_by_one_tol(double tol) { return tol < 0 ? 1e-10 : tol; }
-
-bool all_finite(const absla::Vector& v) {
-    return std::all_of(v.begin(), v.end(), [](double t) { return std::isfinite(t); });
 }
 
 // ---- random right-hand side ---------------------------------------------------------------------
@@ -232,16 +164,17 @@ const char* absp_status_string(int status) {
         case ABSP_INCOMPATIBLE: return "the equations are incompatible";
         case ABSP_SINGULAR: return "the minimiser does not exist or is not unique";
         case ABSP_NOT_CONVERGED: return "the iteration did not converge";
-        case ABSP_NOT_POSITIVE_DEFINITE: return "the matrix G is not positive definite";
+        case ABSP_NOT_POSITIVE_DEFINITE: return "the matrix is not positive definite";
         case ABSP_NO_INTEGER_SOLUTION: return "the equations have no integer solution";
         case ABSP_TOO_LARGE: return "a result does not fit in 64 bits";
+        case ABSP_STOPPED: return "a function supplied by the caller asked to stop";
         case ABSP_NO_MEMORY: return "not enough memory";
         case ABSP_INTERNAL: return "internal error";
         default: return status < 0 && status > ABSP_NO_MEMORY ? "invalid argument" : "unknown status";
     }
 }
 
-const char* absp_last_error(void) { return last_error.c_str(); }
+const char* absp_last_error(void) { return last_error().c_str(); }
 
 int absp_dsolve(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
                 absp_int ldb, double dep_tol, double res_tol, double* X, absp_int ldx, absp_int* rank) {

@@ -4,4 +4,4 @@
 CXX_STD = CXX17
 PKG_CPPFLAGS = -Icore/include -DABSP_STATIC -DABSPACK_HAVE_BLAS
 PKG_LIBS = $(BLAS_LIBS) $(FLIBS)
-OBJECTS = bindings.o core/src/abspack.o core/src/kernels.o core/src/blas.o
+OBJECTS = bindings.o core/src/abspack.o core/src/abspack_iterative.o core/src/kernels.o core/src/blas.o

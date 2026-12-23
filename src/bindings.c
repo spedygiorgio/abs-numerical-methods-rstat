@@ -6,12 +6,15 @@
  * Every function that solves a problem returns a list whose first two elements are
  *     status    the integer returned by the library (0 = success)
  *     message   the explanation of a status different from 0, otherwise ""
- * followed by the results.  No R error is raised while the library is at work, so nothing is left allocated.
+ * followed by the results.  No R error leaves these functions while the library is at work, so nothing is left
+ * allocated; for the errors of the functions written by the user see "functions written in R" below.
  *
- * R stores matrices by columns, as ABSPACK does: no copy is needed.
+ * R stores matrices by columns, as ABSPACK does: no copy is needed.  The indices of sparse matrices are copied,
+ * because those of R have 32 bits and those of ABSPACK 64.
  */
 #include <inttypes.h>
 #include <math.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -207,6 +210,244 @@ static SEXP bind_stochastic(SEXP conditional, SEXP A, SEXP b, SEXP b_cov, SEXP x
     SEXP results[] = {x, cov, G, rank_r};
     SEXP list = answer(status, names, results);
     UNPROTECT(4);
+    return list;
+}
+
+/* ---- sparse matrices ---------------------------------------------------------------------------- */
+
+/* A sparse matrix by rows.  In R it is a list made by as_rows() in R/arguments.R:
+ *     m, n, row_ptr (m + 1 integers), col (counted from 0), val. */
+typedef struct {
+    absp_int m, n;
+    const absp_int *row_ptr, *col;
+    const double *val;
+} sparse_rows;
+
+/* 64-bit copy of a vector of integers.  R releases the memory at the end of .Call. */
+static const absp_int *as_absp_int(SEXP x) {
+    const R_xlen_t size = XLENGTH(x);
+    absp_int *copy = (absp_int *)R_alloc(size > 0 ? (size_t)size : 1, sizeof(absp_int));
+    for (R_xlen_t i = 0; i < size; ++i) copy[i] = INTEGER(x)[i];
+    return copy;
+}
+
+static sparse_rows as_sparse_rows(SEXP list) {
+    sparse_rows A;
+    A.m = asInteger(VECTOR_ELT(list, 0));
+    A.n = asInteger(VECTOR_ELT(list, 1));
+    A.row_ptr = as_absp_int(VECTOR_ELT(list, 2));
+    A.col = as_absp_int(VECTOR_ELT(list, 3));
+    A.val = REAL(VECTOR_ELT(list, 4));
+    return A;
+}
+
+static SEXP bind_sparse_solve(SEXP A_r, SEXP b, SEXP pivoting, SEXP dep_tol, SEXP res_tol) {
+    const sparse_rows A = as_sparse_rows(A_r);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)A.n));
+    absp_int rank = 0;
+    const int status = absp_dsparse_solve(A.m, A.n, A.row_ptr, A.col, A.val, REAL(b), asInteger(pivoting),
+                                          asReal(dep_tol), asReal(res_tol), REAL(x), &rank, NULL);
+    const char *names[] = {"x", "rank", NULL};
+    SEXP rank_r = PROTECT(count(rank));
+    SEXP results[] = {x, rank_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(2);
+    return list;
+}
+
+static SEXP bind_sparse_kkt(SEXP G_r, SEXP g, SEXP C_r, SEXP c, SEXP tol, SEXP dep_tol, SEXP max_iter) {
+    const sparse_rows G = as_sparse_rows(G_r), C = as_sparse_rows(C_r);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)G.n)), multipliers = PROTECT(nan_vector((R_xlen_t)C.m));
+    absp_int rank = 0, iterations = 0;
+    const int status = absp_dsparse_kkt(G.n, C.m, G.row_ptr, G.col, G.val, REAL(g), C.row_ptr, C.col, C.val, REAL(c),
+                                        asReal(tol), asReal(dep_tol), asInteger(max_iter), REAL(x), REAL(multipliers),
+                                        &rank, &iterations);
+    const char *names[] = {"x", "multipliers", "rank", "iterations", NULL};
+    SEXP rank_r = PROTECT(count(rank)), iterations_r = PROTECT(count(iterations));
+    SEXP results[] = {x, multipliers, rank_r, iterations_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(4);
+    return list;
+}
+
+/* ---- functions written in R ---------------------------------------------------------------------- */
+
+/* The library calls a function of the user, and that function may fail or be interrupted.  R would then jump
+ * straight to its own error handler, over the C++ code of the library, whose memory would be lost.  So the jump is
+ * stopped half-way, in this order:
+ *   1. R_UnwindProtect() runs the R function; if R wants to jump, it first calls stop_jump();
+ *   2. stop_jump() goes back to call_r(), which is still on this side of the library;
+ *   3. call_r() returns 1, the library releases its memory and returns ABSP_STOPPED;
+ *   4. finish_jump() lets R continue its jump from where it was.
+ * The error reaches the user unchanged, with its class, as if there were no C code in between. */
+typedef struct {
+    SEXP token;  /* where R keeps the interrupted jump */
+    int stopped; /* true if there is one */
+} r_calls;
+
+/* One call  f(x, extra), whose result, `size` doubles, goes to `out`.  The function f is always a wrapper written
+ * in this package, which has already checked what the function of the user returned.
+ * extra is the vector d if there is one, the integer `index` if it is not negative, otherwise NULL. */
+typedef struct {
+    SEXP f;
+    const double *x, *d;
+    R_xlen_t nx, nd, size;
+    int index;
+    double *out;
+} r_call;
+
+static SEXP real_copy(const double *x, R_xlen_t n) {
+    SEXP copy = allocVector(REALSXP, n);
+    if (n > 0) memcpy(REAL(copy), x, (size_t)n * sizeof(double));
+    return copy;
+}
+
+static SEXP evaluate(void *data) {
+    const r_call *c = (const r_call *)data;
+    SEXP x = PROTECT(real_copy(c->x, c->nx));
+    SEXP extra = PROTECT(c->d ? real_copy(c->d, c->nd) : c->index >= 0 ? ScalarInteger(c->index) : R_NilValue);
+    SEXP call = PROTECT(lang3(c->f, x, extra));
+    SEXP value = PROTECT(eval(call, R_GlobalEnv));
+    if (TYPEOF(value) != REALSXP || XLENGTH(value) != c->size) error("abspack: internal error in a callback");
+    if (c->size > 0) memcpy(c->out, REAL(value), (size_t)c->size * sizeof(double));
+    UNPROTECT(4);
+    return R_NilValue;
+}
+
+static void stop_jump(void *data, Rboolean jump) {
+    if (jump) longjmp(*(jmp_buf *)data, 1);
+}
+
+/* Returns 0, or 1 to ask the library to stop. */
+static int call_r(r_calls *calls, r_call *c) {
+    jmp_buf here;
+    if (setjmp(here)) {
+        calls->stopped = 1;
+        return 1;
+    }
+    R_UnwindProtect(evaluate, c, stop_jump, &here, calls->token);
+    return 0;
+}
+
+/* To be called right after the function of the library. */
+static void finish_jump(r_calls *calls) {
+    if (calls->stopped) R_ContinueUnwind(calls->token);
+}
+
+/* ---- iterative methods --------------------------------------------------------------------------- */
+
+typedef struct {
+    r_calls calls;
+    SEXP f; /* f(x, 0) = A x,  f(x, 1) = A'x */
+    absp_int m, n;
+} product_data;
+
+static int call_product(int transposed, const double *x, double *y, void *data) {
+    product_data *p = (product_data *)data;
+    r_call c = {p->f, x, NULL, (R_xlen_t)(transposed ? p->m : p->n), 0, (R_xlen_t)(transposed ? p->n : p->m),
+                transposed ? 1 : 0, y};
+    return call_r(&p->calls, &c);
+}
+
+/* A is a list of as_rows() or, if m and n are not NULL, a function.  max_iter must be positive: it gives the size of
+ * the history. */
+static SEXP bind_krylov(SEXP method, SEXP A_r, SEXP m, SEXP n, SEXP b, SEXP tol, SEXP max_iter, SEXP restart) {
+    const int steps = asInteger(max_iter), matrix = isNull(m);
+    sparse_rows A = {0, 0, NULL, NULL, NULL};
+    if (matrix) A = as_sparse_rows(A_r);
+    else A.m = asInteger(m), A.n = asInteger(n);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)A.n)), history = PROTECT(nan_vector((R_xlen_t)steps + 1));
+    absp_int iterations = 0;
+    double residual = R_NaN;
+    int status;
+    if (matrix) {
+        status = absp_dsparse_krylov(asInteger(method), A.m, A.n, A.row_ptr, A.col, A.val, REAL(b), asReal(tol), steps,
+                                     asInteger(restart), REAL(x), &iterations, &residual, REAL(history));
+    } else {
+        product_data p = {{PROTECT(R_MakeUnwindCont()), 0}, A_r, A.m, A.n};
+        status = absp_dkrylov(asInteger(method), A.m, A.n, call_product, &p, REAL(b), asReal(tol), steps,
+                              asInteger(restart), REAL(x), &iterations, &residual, REAL(history));
+        finish_jump(&p.calls);
+        UNPROTECT(1);
+    }
+    const char *names[] = {"x", "iterations", "residual", "history", NULL};
+    SEXP iterations_r = PROTECT(count(iterations)), residual_r = PROTECT(ScalarReal(residual));
+    SEXP results[] = {x, iterations_r, residual_r, history};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(4);
+    return list;
+}
+
+/* ---- nonlinear problems -------------------------------------------------------------------------- */
+
+typedef struct {
+    r_calls calls;
+    SEXP f, jacobian; /* f(x, i): equation i, counted from 1, or all of them if i is 0.  The same for its derivatives. */
+    absp_int n;
+} equations_data;
+
+static int call_values(absp_int i, const double *x, double *out, void *data) {
+    equations_data *e = (equations_data *)data;
+    r_call c = {e->f, x, NULL, (R_xlen_t)e->n, 0, i < 0 ? (R_xlen_t)e->n : 1, (int)i + 1, out};
+    return call_r(&e->calls, &c);
+}
+
+static int call_jacobian(absp_int i, const double *x, double *out, void *data) {
+    equations_data *e = (equations_data *)data;
+    const R_xlen_t n = (R_xlen_t)e->n;
+    r_call c = {e->jacobian, x, NULL, n, 0, i < 0 ? n * n : n, (int)i + 1, out};
+    return call_r(&e->calls, &c);
+}
+
+static SEXP bind_nonlinear(SEXP method, SEXP whole, SEXP f, SEXP jacobian, SEXP x0, SEXP safeguards, SEXP tol,
+                           SEXP max_iter) {
+    const absp_int n = XLENGTH(x0);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)n));
+    equations_data e = {{PROTECT(R_MakeUnwindCont()), 0}, f, jacobian, n};
+    double residual = R_NaN;
+    absp_int iterations = 0, evaluations = 0;
+    const int status = absp_dnonlinear(asInteger(method), n, asLogical(whole) ? 1 : 0, call_values,
+                                       isNull(jacobian) ? NULL : call_jacobian, &e, REAL(x0),
+                                       asLogical(safeguards) ? 1 : 0, asReal(tol), asInteger(max_iter), REAL(x),
+                                       &residual, &iterations, &evaluations);
+    finish_jump(&e.calls);
+    const char *names[] = {"x", "residual", "iterations", "evaluations", NULL};
+    SEXP residual_r = PROTECT(ScalarReal(residual)), iterations_r = PROTECT(count(iterations));
+    SEXP evaluations_r = PROTECT(count(evaluations));
+    SEXP results[] = {x, residual_r, iterations_r, evaluations_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(5);
+    return list;
+}
+
+typedef struct {
+    r_calls calls;
+    SEXP f; /* f(x, NULL): the values;  f(x, d): the product of their derivatives and the vector d */
+    absp_int m, n;
+} residuals_data;
+
+static int call_residuals(const double *x, const double *d, double *out, void *data) {
+    residuals_data *r = (residuals_data *)data;
+    r_call c = {r->f, x, d, (R_xlen_t)r->n, (R_xlen_t)r->n, (R_xlen_t)r->m, -1, out};
+    return call_r(&r->calls, &c);
+}
+
+static SEXP bind_nonlinear_lstsq(SEXP method, SEXP m, SEXP f, SEXP derivatives, SEXP x0, SEXP tol, SEXP max_iter) {
+    const absp_int n = XLENGTH(x0);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)n));
+    residuals_data r = {{PROTECT(R_MakeUnwindCont()), 0}, f, asInteger(m), n};
+    double sum = R_NaN;
+    absp_int iterations = 0, evaluations = 0;
+    const int status = absp_dnonlinear_lstsq(asInteger(method), r.m, n, call_residuals, asLogical(derivatives) ? 1 : 0, &r,
+                                             REAL(x0), asReal(tol), asInteger(max_iter), REAL(x), &sum, &iterations,
+                                             &evaluations);
+    finish_jump(&r.calls);
+    const char *names[] = {"x", "sum_squares", "iterations", "evaluations", NULL};
+    SEXP sum_r = PROTECT(ScalarReal(sum)), iterations_r = PROTECT(count(iterations));
+    SEXP evaluations_r = PROTECT(count(evaluations));
+    SEXP results[] = {x, sum_r, iterations_r, evaluations_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(5);
     return list;
 }
 
@@ -421,6 +662,11 @@ static const R_CallMethodDef entries[] = {
     ENTRY(bind_feasible, 7),
     ENTRY(bind_lp, 6),
     ENTRY(bind_stochastic, 9),
+    ENTRY(bind_sparse_solve, 5),
+    ENTRY(bind_sparse_kkt, 7),
+    ENTRY(bind_krylov, 8),
+    ENTRY(bind_nonlinear, 8),
+    ENTRY(bind_nonlinear_lstsq, 7),
     ENTRY(bind_stream_create, 4),
     ENTRY(bind_stream_add, 3),
     ENTRY(bind_stream_solution, 2),
