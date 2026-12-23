@@ -320,6 +320,9 @@ ABSP_API int absp_dstochastic(int kind, absp_int m, absp_int n, const double *A,
 
 typedef struct absp_dstream absp_dstream;   /* opaque */
 
+/* If one of the functions that change a stream returns ABSP_NO_MEMORY the change is incomplete: from then on every
+ * function returns ABSP_NO_MEMORY for that stream, and only absp_dstream_free can be used. */
+
 /* Which solution the stream keeps up to date.  The values never change. */
 enum {
     ABSP_STREAM_BASIC = 0,    /* basic solution (implicit LX); n*n numbers of memory */

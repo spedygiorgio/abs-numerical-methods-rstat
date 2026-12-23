@@ -28,6 +28,8 @@
 //   which is the "constraint preconditioner" of the literature on saddle-point systems.  It needs no code of its own: it is
 //   the method above in the unknown u, p = L^{-T} u, with L^{-1} G L^{-T}, C L^{-T} and L^{-1} g in place of G, C and g.
 #pragma once
+#include <limits>
+
 #include "incomplete_cholesky.hpp"
 #include "kkt.hpp"
 #include "limited_memory.hpp"

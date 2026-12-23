@@ -123,7 +123,8 @@ model_residuals <- function(p) p[1] * exp(p[2] * times) - data_points
 model_derivatives <- function(p) cbind(exp(p[2] * times), p[1] * times * exp(p[2] * times))
 
 test_that("nonlinear least squares", {
-  best <- unname(coef(nls(data_points ~ a * exp(b * times), start = list(a = 2, b = 1), control = list(tol = 1e-9))))
+  # The usual tolerance of nls(): with a smaller one its approximate derivatives may stop it before the end.
+  best <- unname(coef(nls(data_points ~ a * exp(b * times), start = list(a = 2, b = 1))))
   for (method in c("predicted", "refreshed", "gauss_newton")) {
     results <- list(
       absp_nonlinear_lstsq(model_residuals, c(1, 1), method = method),
@@ -131,7 +132,8 @@ test_that("nonlinear least squares", {
       absp_nonlinear_lstsq(model_residuals, c(1, 1), jvp = function(p, d) model_derivatives(p) %*% d, method = method)
     )
     for (r in results) {
-      expect_equal(r$x, best, tolerance = 1e-6)
+      expect_equal(r$x, best, tolerance = 1e-5)
+      expect_close(crossprod(model_derivatives(r$x), model_residuals(r$x)), 0, 1e-5) # the condition for a minimum
       expect_equal(r$sum_squares, sum(model_residuals(r$x)^2))
     }
   }

@@ -119,7 +119,8 @@ inline ImplicitResult solve_implicit(const Matrix& A, const Vector& b, ImplicitO
         const double ri = dot(a, res.x.data(), n) - b[i];   // violation of equation i
 
         // Dependent equation (s = 0)?  Redundant if satisfied, otherwise the system is incompatible.
-        if (norm_at(s, free_cols) <= opt.dep_tol * std::max(na, 1e-300)) {
+        // Without free columns it is always so: the comparison alone would be false if ||a|| is NaN or infinite.
+        if (free_cols.empty() || norm_at(s, free_cols) <= opt.dep_tol * std::max(na, 1e-300)) {
             if (detail::equation_holds(ri, b[i], na, norm(res.x), opt.res_tol, largest_x)) {
                 res.dependent_rows.push_back(i);
                 continue;

@@ -107,7 +107,8 @@ public:
         Vector sr = reduced(a, ap);                    // in the order of the rows of C
         for (std::size_t j = 0; j < sr.size(); ++j) s_[owner_[j]] = sr[j];
         const double ri = dot(a, x_.data(), n_) - b;   // how much the equation is violated now
-        if (norm_at(s_, free_) <= dep_tol_ * std::max(na, 1e-300)) {
+        // With n equations every other one is dependent; the comparison alone would be false if ||a|| overflows.
+        if (free_.empty() || norm_at(s_, free_) <= dep_tol_ * std::max(na, 1e-300)) {
             return detail::equation_holds(ri, b, na, norm(x_), res_tol_) ? Status::Redundant : Status::Incompatible;
         }
         // pivot = unused column with the largest |s_r| (implicit LX)
@@ -189,6 +190,7 @@ public:
         if (!removable_) throw std::logic_error("absla::IncrementalLx: construct with removable = true");
         const std::size_t T = piv_.size();
         if (u.size() != T || v.size() != n_) throw std::invalid_argument("absla::IncrementalLx::rank_one_update: wrong sizes");
+        if (T == 0) return {UpdateStatus::Updated, 0};      // no equations: nothing to change, and no pivot to exchange
         // The quantities d, w, s, sigma of the header comment.
         Vector d(T, 0.0), w(T, 0.0);
         double sigma = 1.0, sigma_scale = 1.0;

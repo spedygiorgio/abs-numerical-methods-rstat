@@ -101,6 +101,9 @@ inline bool try_incomplete_cholesky(const SparseMatrix& G, const Vector& s, doub
             }
             k = after;
         }
+        // NaN has no order: std::nth_element could leave the array.  The factorization has failed anyway.
+        for (std::size_t i : pattern)
+            if (!std::isfinite(w[i])) return false;
         // ---- the largest elements ---------------------------------------------------------------------------
         if (pattern.size() > keep) {
             const auto larger = [&](std::size_t a, std::size_t b) { return std::fabs(w[a]) > std::fabs(w[b]); };

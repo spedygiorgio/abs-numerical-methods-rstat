@@ -49,6 +49,7 @@ struct SparseMatrix {
                                                     : std::get<1>(a) < std::get<1>(b);
         });
         SparseMatrix S;
+        if (m + 1 == 0) throw std::length_error("absla::SparseMatrix::from_triplets: too many rows");  // m + 1 would wrap
         S.rows = m;
         S.cols = n;
         S.row_ptr.assign(m + 1, 0);
@@ -158,7 +159,8 @@ inline SparseMatrix read_matrix_market(const std::string& path) {
     while (std::getline(in, line))  // skip the comment lines
         if (!line.empty() && line[0] != '%') break;
     std::size_t m = 0, n = 0, entries = 0;
-    std::istringstream(line) >> m >> n >> entries;
+    if (!(std::istringstream(line) >> m >> n >> entries))
+        throw std::runtime_error("absla::read_matrix_market: the line with the sizes is missing or wrong");
     std::vector<std::tuple<std::size_t, std::size_t, double>> t;
     t.reserve((symmetric || skew) ? 2 * entries : entries);
     for (std::size_t e = 0; e < entries; ++e) {
