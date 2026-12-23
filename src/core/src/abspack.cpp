@@ -42,6 +42,7 @@ struct absp_dstream {
     std::unique_ptr<absla::StreamingHuang> min_norm;
     bool editable = false;                             // `basic` was built with removable = true
     absla::Vector rhs;                                 // if editable: b of the equations held
+    bool broken = false;                               // a change was interrupted: see Change below
 };
 
 struct absp_integers {
@@ -181,11 +182,27 @@ void to_columns(const absla::Matrix& R, double* A, Int ld) {
         for (std::size_t j = 0; j < R.cols; ++j) A[static_cast<Int>(i) + static_cast<Int>(j) * ld] = R(i, j);
 }
 
-// ---- streams that can be changed -------------------------------------------------------------------
+// ---- streams -----------------------------------------------------------------------------------------
+
+// A change of a stream touches several arrays.  If memory ends in the middle they no longer agree with each other, and
+// a later call could read outside them: the stream is marked, and accepts only absp_dstream_free.
+void require_whole(const absp_dstream* stream) {
+    if (stream->broken) throw Problem{ABSP_NO_MEMORY, "an earlier call on this stream ran out of memory: release it"};
+}
+class Change {
+public:
+    explicit Change(absp_dstream* stream) : stream_(stream) { stream_->broken = true; }
+    void done() { stream_->broken = false; }           // not called when an exception is thrown
+private:
+    absp_dstream* stream_;
+};
+
+// Streams that can be changed.
 
 absla::IncrementalLx& editable(absp_dstream* stream) {
     require(stream != nullptr, 1, "stream is NULL");
     require(stream->editable, 1, "the stream was not created with ABSP_STREAM_EDITABLE");
+    require_whole(stream);
     return *stream->basic;
 }
 
@@ -623,6 +640,8 @@ int absp_dstream_add(absp_dstream* stream, const double* a, absp_int inca, doubl
         require(std::isfinite(beta), 4, "beta is NaN or infinity");
         absla::Vector row(static_cast<std::size_t>(stream->n));
         for (Int j = 0; j < stream->n; ++j) row[j] = a[j * inca];
+        require_whole(stream);
+        Change change(stream);
         bool is_new, contradiction;
         if (stream->basic) {
             const auto s = stream->basic->add_equation(row, beta);
@@ -634,6 +653,7 @@ int absp_dstream_add(absp_dstream* stream, const double* a, absp_int inca, doubl
             contradiction = s == absla::StreamingHuang::Status::Incompatible;
         }
         if (stream->editable && is_new) stream->rhs.push_back(beta);
+        change.done();
         if (added) *added = is_new ? 1 : 0;
         return contradiction ? ABSP_INCOMPATIBLE : ABSP_OK;
     });
@@ -643,6 +663,7 @@ int absp_dstream_solution(const absp_dstream* stream, double* x, absp_int* rank)
     return guarded([&] {
         require(stream != nullptr, 1, "stream is NULL");
         require(x != nullptr, 2, "x is NULL");
+        require_whole(stream);
         const absla::Vector& s = stream->basic ? stream->basic->x() : stream->min_norm->x();
         std::copy(s.begin(), s.end(), x);
         if (rank) *rank = Int(stream->basic ? stream->basic->rank() : stream->min_norm->rank());
@@ -655,6 +676,7 @@ int absp_dstream_nullspace(const absp_dstream* stream, double* Z, absp_int ldz) 
         require(stream != nullptr, 1, "stream is NULL");
         require(Z != nullptr, 2, "Z is NULL");
         check_ld(ldz, stream->n, 3, "ldz must be >= n");
+        require_whole(stream);
         const Int n = stream->n;
         if (stream->basic) {
             const absla::Matrix B = stream->basic->null_space();
@@ -679,9 +701,11 @@ int absp_dstream_remove(absp_dstream* stream, absp_int i) {
     return guarded([&] {
         absla::IncrementalLx& lx = editable(stream);
         require(i >= 0 && i < Int(lx.rank()), 2, "there is no equation with this number");
+        Change change(stream);
         lx.remove_equation(static_cast<std::size_t>(i));
         stream->rhs.erase(stream->rhs.begin() + static_cast<std::ptrdiff_t>(i));
         lx.solve(stream->rhs);
+        change.done();
         return ABSP_OK;
     });
 }
@@ -693,13 +717,19 @@ int absp_dstream_rank_one(absp_dstream* stream, const double* u, const double* v
         check_input(u, k, 1, k, 2, "u is NULL or contains NaN or infinity");
         check_input(v, n, 1, n, 3, "v is NULL or contains NaN or infinity");
         if (removed) *removed = -1;
-        const auto r = lx.rank_one_update(absla::Vector(u, u + k), absla::Vector(v, v + n));
-        if (r.status == absla::IncrementalLx::UpdateStatus::Incompatible) return ABSP_INCOMPATIBLE;
+        const absla::Vector uk(u, u + k), vn(v, v + n);
+        Change change(stream);
+        const auto r = lx.rank_one_update(uk, vn);
+        if (r.status == absla::IncrementalLx::UpdateStatus::Incompatible) {
+            change.done();                             // nothing was changed
+            return ABSP_INCOMPATIBLE;
+        }
         if (r.status == absla::IncrementalLx::UpdateStatus::RankReduced) {
             stream->rhs.erase(stream->rhs.begin() + static_cast<std::ptrdiff_t>(r.equation));
             if (removed) *removed = Int(r.equation);
         }
         lx.solve(stream->rhs);
+        change.done();
         return ABSP_OK;
     });
 }
@@ -709,8 +739,10 @@ int absp_dstream_set_rhs(absp_dstream* stream, const double* b) {
         absla::IncrementalLx& lx = editable(stream);
         const Int k = Int(lx.rank());
         check_input(b, k, 1, k, 2, "b is NULL or contains NaN or infinity");
+        Change change(stream);
         stream->rhs.assign(b, b + k);
         lx.solve(stream->rhs);
+        change.done();
         return ABSP_OK;
     });
 }

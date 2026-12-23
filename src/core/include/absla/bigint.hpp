@@ -392,7 +392,12 @@ struct IntegerMatrix {
     std::vector<BigInt> data;
 
     IntegerMatrix() = default;
-    IntegerMatrix(std::size_t r, std::size_t c) : rows(r), cols(c), data(r * c) {}
+    IntegerMatrix(std::size_t r, std::size_t c) : rows(r), cols(c), data(size(r, c)) {}
+    // r * c, refusing sizes whose product does not fit, as Matrix::size: it would wrap around to a small number.
+    static std::size_t size(std::size_t r, std::size_t c) {
+        if (c != 0 && r > static_cast<std::size_t>(-1) / c) throw std::length_error("absla::IntegerMatrix: too large");
+        return r * c;
+    }
     // IntegerMatrix A({{1, 2}, {3, 4}});
     explicit IntegerMatrix(const std::vector<IntegerVector>& r)
         : IntegerMatrix(r.size(), r.empty() ? 0 : r[0].size()) {

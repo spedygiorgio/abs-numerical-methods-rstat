@@ -464,6 +464,8 @@ inline InequalityResult solve_linear_inequalities(const Matrix& A, const Vector&
         const std::size_t width = (free + p - 1) / p;        // unknowns per block, m_l in the paper
         std::vector<std::size_t> order(kr);
         while (f() > 0 && out.outer < opt.max_outer) {
+            // NaN (overflow in the data) has no order, and std::sort could leave the array.
+            if (std::any_of(value.begin(), value.end(), [](double t) { return std::isnan(t); })) break;
             ++out.outer;
             const double before = f();
             // Block 0: orthonormal basis of the gradients of the most violated rows.  All the active

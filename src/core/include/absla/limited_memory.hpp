@@ -191,7 +191,8 @@ public:
         }
         const double ns = norm(s);
         const double viol = dot(a, x_.data(), n_) - beta;
-        if (ns <= dep_tol_ * std::max(na, 1e-300)) {
+        // With n equations H = 0, and what is left of s is only rounding noise, whatever dep_tol is.
+        if (Q_.rows == n_ || ns <= dep_tol_ * std::max(na, 1e-300)) {
             return detail::equation_holds(viol, beta, na, norm(x_), res_tol_) ? Status::Redundant : Status::Incompatible;
         }
         for (double& t : s) t /= ns;                    // q = H a / ||H a||

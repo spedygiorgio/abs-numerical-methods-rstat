@@ -13,6 +13,7 @@
 //   * The linear system is always  A x = b  with A of size m x n  (m equations, n unknowns).
 //     The i-th equation is  a_i^T x = b_i,  where a_i^T is the i-th ROW of A.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
