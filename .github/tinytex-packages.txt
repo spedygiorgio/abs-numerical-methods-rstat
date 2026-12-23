@@ -1,0 +1,6 @@
+# LaTeX packages for the PDF manual (cran-release.yaml). The vignette is HTML and needs none.
+# Any other missing package is installed by .github/scripts/cran_manual_tex.sh.
+collection-fontsrecommended
+collection-latexrecommended
+inconsolata
+makeindex

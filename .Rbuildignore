@@ -7,3 +7,5 @@
 ^src/.*\.(o|so|dll)$
 ^doc$
 ^Meta$
+^cran-comments\.md$
+^\.ccache$

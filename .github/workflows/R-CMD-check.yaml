@@ -1,0 +1,233 @@
+# R CMD check, with the design of the workflow of the packages markovchain and lifecontingencies.
+#
+# * Every PR gets a fast 3-config matrix; every push to main and manual run gets
+#   the full matrix. Changes that cannot affect R CMD check are filtered with
+#   paths-ignore.
+# * The vignette is R Markdown (HTML): pandoc is enough, no LaTeX. The PDF
+#   manual is checked by cran-release.yaml.
+# * C++ is compiled through ccache on Linux.
+# * Superseded PR runs are cancelled.
+# * macOS is checked by a separate workflow (R-CMD-check-macos.yaml), outside
+#   the gate.
+#
+# Publishability gate
+# -------------------
+# Every run executes `R CMD check --as-cran` and fails on ERRORs and WARNINGs.
+# NOTEs are judged by .github/scripts/check-cran-notes.R: only those justified
+# in cran-comments.md are accepted. When the pull request title or one of the
+# commits is a conventional `feat`/`fix` (or a breaking change), or the run is
+# started by hand, any other NOTE also fails the run ("strict" mode). For other
+# commit types unexpected NOTEs are reported as annotations only.
+#
+# The job `CI gate` aggregates everything: make it the only required status
+# check in the branch protection rules.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'cran-comments.md'
+      - '.github/workflows/cran-release.yaml'
+      - '.github/scripts/cran_*'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'cran-comments.md'
+      - '.github/workflows/cran-release.yaml'
+      - '.github/scripts/cran_*'
+  workflow_dispatch:
+
+name: R-CMD-check
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Decide whether this run is "strict" (see above).
+  commit-type:
+    name: Commit type
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      strict: ${{ steps.type.outputs.strict }}
+      reason: ${{ steps.type.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: type
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          # untrusted text: passed through the environment, never interpolated
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          RANGE=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE="${PR_BASE}..${PR_HEAD}"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${PUSH_BEFORE}..${PUSH_AFTER}"
+          fi
+          export RANGE
+          .github/scripts/commit-type.sh
+
+      - name: Summary
+        shell: bash
+        env:
+          STRICT: ${{ steps.type.outputs.strict }}
+          REASON: ${{ steps.type.outputs.reason }}
+        run: |
+          {
+            echo "### Publishability check"
+            echo "Strict (NOTEs are blocking): **${STRICT}** (${REASON})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The C++ library in src/core/ is a copy: it must be the one of the commit declared.
+  copy:
+    name: src/core is the library at the commit declared
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          git clone --quiet https://github.com/spedygiorgio/abs-numerical-methods-core /tmp/core
+          tools/update_core.sh /tmp/core "$(cat src/core/COMMIT)"
+          git add -A src/core
+          git diff --cached --exit-code
+
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      config: ${{ steps.set.outputs.config }}
+    steps:
+      - id: set
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            config='[
+              {"os":"ubuntu-latest","r":"release"},
+              {"os":"ubuntu-latest","r":"devel","http-user-agent":"release"},
+              {"os":"windows-latest","r":"release"}
+            ]'
+          else
+            config='[
+              {"os":"ubuntu-latest","r":"release"},
+              {"os":"ubuntu-latest","r":"devel","http-user-agent":"release"},
+              {"os":"ubuntu-latest","r":"oldrel-1"},
+              {"os":"ubuntu-latest","r":"4.1"},
+              {"os":"windows-latest","r":"release"},
+              {"os":"windows-latest","r":"devel","http-user-agent":"release"}
+            ]'
+          fi
+          echo "config=$(echo "$config" | tr -d '\n ')" >> "$GITHUB_OUTPUT"
+
+  R-CMD-check:
+    needs: [matrix, commit-type]
+    runs-on: ${{ matrix.config.os }}
+    timeout-minutes: 60
+
+    name: ${{ matrix.config.os }} (${{ matrix.config.r }})
+
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJSON(needs.matrix.outputs.config) }}
+
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      R_KEEP_PKG_SOURCE: yes
+      NO_COLOR: "1"
+      R_CLI_NUM_COLORS: "1"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Setup is retried once: downloads occasionally fail transiently.
+      - id: pandoc
+        uses: r-lib/actions/setup-pandoc@v2
+        continue-on-error: true
+
+      - if: steps.pandoc.outcome == 'failure'
+        uses: r-lib/actions/setup-pandoc@v2
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.config.r }}
+          http-user-agent: ${{ matrix.config.http-user-agent }}
+          use-public-rspm: true
+
+      # ---- ccache for the C++ code (Linux only)
+      - name: Set up ccache
+        if: runner.os == 'Linux'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ matrix.config.os }}-${{ matrix.config.r }}
+          max-size: 500M
+
+      - name: Compile through ccache
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p ~/.R
+          {
+            for v in CC CXX CXX11 CXX14 CXX17 CXX20; do
+              val=$(R CMD config $v 2>/dev/null) || continue
+              [ -n "$val" ] && echo "$v = ccache $val"
+            done
+            echo "MAKEFLAGS = -j4"
+          } > ~/.R/Makevars
+          cat ~/.R/Makevars
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::rcmdcheck
+          needs: check
+          cache: true
+
+      - uses: r-lib/actions/check-r-package@v2
+        with:
+          upload-snapshots: true
+          build_args: 'c("--no-manual")'
+          args: 'c("--no-manual", "--as-cran")'
+
+      # NOTEs are not fatal for check-r-package; judge them here.
+      - name: CRAN readiness (NOTEs)
+        shell: bash
+        env:
+          STRICT: ${{ needs.commit-type.outputs.strict }}
+        run: |
+          log=$(ls check/*.Rcheck/00check.log | head -n 1)
+          Rscript .github/scripts/check-cran-notes.R "$log" "$STRICT"
+
+  # Single status to require in the branch protection rules: it is red if any
+  # of the other jobs failed or was cancelled.
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs: [commit-type, copy, matrix, R-CMD-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All required jobs succeeded
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: ${RESULTS}"
+          for r in ${RESULTS}; do
+            if [ "$r" != "success" ]; then
+              echo "::error::At least one job did not succeed (${r}): the package is not publishable as it stands."
+              exit 1
+            fi
+          done
