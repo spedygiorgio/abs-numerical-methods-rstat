@@ -23,8 +23,6 @@
 #    PR opened with GITHUB_TOKEN does not start the CI by itself.
 # Nothing is sent to CRAN: the submission stays manual.
 on:
-  push:
-    branches: [claude/project-thread-c0jtq9]
   workflow_dispatch:
     inputs:
       bump:
@@ -64,7 +62,7 @@ jobs:
       contents: read
     steps:
       - name: Only from main
-        if: false
+        if: github.ref != 'refs/heads/main'
         run: |
           echo "::error::run this workflow on main (it was started on ${GITHUB_REF})"
           exit 1
@@ -80,7 +78,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GATE_WAIT_MINUTES: 30  # wait for runs still in progress
         run: |
-          true || python3 .github/scripts/cran_gate.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+          python3 .github/scripts/cran_gate.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
             .github/workflows/R-CMD-check.yaml
 
   build:

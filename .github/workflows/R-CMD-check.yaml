@@ -23,7 +23,7 @@
 # check in the branch protection rules.
 on:
   push:
-    branches: [main, claude/project-thread-c0jtq9]
+    branches: [main]
     paths-ignore:
       - 'README.md'
       - 'cran-comments.md'
