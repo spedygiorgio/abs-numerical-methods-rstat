@@ -36,6 +36,8 @@ functions agree and \code{absp_solve()} is faster.
 Unlike in \code{\link[=solve]{solve()}}, a rectangular or singular matrix is not an error. When the system has many solutions,
 \code{absp_solve()} returns a \emph{basic} one, with at least \code{n - rank} zeros. If you expect a unique solution, check
 that \code{rank} equals the number of unknowns.
+
+\code{A} and \code{b} may be complex, here and in \code{\link[=absp_lstsq]{absp_lstsq()}} and \code{\link[=absp_nullspace]{absp_nullspace()}}. If one of them is, so is \code{x}.
 }
 \section{Errors}{
 

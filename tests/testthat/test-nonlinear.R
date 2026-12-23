@@ -28,8 +28,12 @@ test_that("every method, whole and one equation at a time", {
       function(i, x) broyden(x)[i], x0, if (!is.null(J)) function(i, x) J(x)[i, ], method,
       componentwise = TRUE, safeguards = safeguards
     )
-    expect_identical(single$x, r$x)
-    expect_identical(single$iterations, r$iterations)
+    if (method == "quasi_newton") { # the only one that chooses the points according to how f is given
+      expect_close(single$x, r$x, 1e-9)
+    } else {
+      expect_identical(single$x, r$x)
+      expect_identical(single$iterations, r$iterations)
+    }
   }
 })
 
@@ -135,4 +139,78 @@ test_that("nonlinear least squares", {
   expect_s3_class(e, "absp_not_converged")
   expect_length(e$result$x, 2)
   expect_error(absp_nonlinear_lstsq(model_residuals, c(1, 1), function(p) t(model_derivatives(p))), "12 rows and 2 columns")
+})
+
+rosenbrock <- function(x) 100 * (x[[2]] - x[[1]]^2)^2 + (1 - x[[1]])^2
+rosenbrock_gradient <- function(x) {
+  c(-400 * x[[1]] * (x[[2]] - x[[1]]^2) - 2 * (1 - x[[1]]), 200 * (x[[2]] - x[[1]]^2))
+}
+
+test_that("minimize: optimality conditions", {
+  none <- matrix(0, 0, 2)
+  cases <- list(
+    list(A = none, b = numeric(), C = none, d = numeric()),
+    list(A = t(c(1, 1)), b = 1, C = none, d = numeric()),
+    list(A = none, b = numeric(), C = rbind(c(1, 0), c(0, -1)), d = c(0.5, 3))
+  )
+  for (gradient in list(NULL, rosenbrock_gradient)) {
+    for (p in cases) {
+      calls <- 0
+      counted <- function(x) {
+        calls <<- calls + 1
+        rosenbrock(x)
+      }
+      r <- absp_minimize(counted, c(u = -1.2, v = 1), gradient, p$A, p$b, p$C, p$d)
+      expect_equal(r$evaluations, calls)
+      expect_identical(r$value, rosenbrock(r$x))
+      expect_named(r$x, c("u", "v"))
+      expect_close(rosenbrock_gradient(r$x) + t(p$A) %*% r$y + t(p$C) %*% r$z, 0, 1e-3)
+      expect_close(p$A %*% r$x, p$b, 1e-12)
+      slack <- p$d - drop(p$C %*% r$x)
+      expect_true(all(slack > -1e-12) && all(r$z >= 0) && all(r$z[slack > 1e-9] == 0))
+      if (length(p$b) + length(p$d) == 0) expect_close(r$x, 1, 1e-5)
+    }
+  }
+})
+
+test_that("minimize: the same point as qp", {
+  set.seed(3)
+  G <- positive_definite(12)
+  g <- 10 * rnorm(12)
+  A <- normal(2, 12)
+  C <- normal(20, 12)
+  inside <- rnorm(12)
+  b <- drop(A %*% inside)
+  d <- drop(C %*% inside) + 0.1
+  best <- absp_qp(G, g, A, b, C, d)
+  r <- absp_minimize(function(x) sum(x * (G %*% x)) / 2 - sum(g * x), numeric(12), function(x) G %*% x - g, A, b, C, d)
+  expect_close(r$x, best$x, 1e-5)
+  expect_close(r$z, best$z, 1e-3)
+  expect_true(any(r$z > 0))
+})
+
+test_that("minimize: problems without solution, errors", {
+  # The gradient is not asked for where the function is not defined.
+  slope <- function(x) if (x > 0) 1 - 1 / x else stop("not defined")
+  expect_equal(absp_minimize(function(x) if (x > 0) x - log(x) else NaN, 10, slope)$x, 1, tolerance = 1e-6)
+
+  e <- error_of(absp_minimize(rosenbrock, c(0, 0), C = rbind(c(1, 0), c(-1, 0)), d = c(0, -1)))
+  expect_s3_class(e, "absp_incompatible")
+  expect_null(e$result)
+  e <- error_of(absp_minimize(function(x) x[1], c(0, 0), A = t(c(1, 1)), b = 0))
+  expect_s3_class(e, "absp_unbounded")
+  expect_equal(sum(e$result$x), 0)
+  e <- error_of(absp_minimize(rosenbrock, c(-1.2, 1), max_iter = 2))
+  expect_s3_class(e, "absp_not_converged")
+  expect_lt(e$result$value, 24.2)
+
+  mine <- structure(class = c("mine", "error", "condition"), list(message = "stop here", call = NULL))
+  expect_identical(error_of(absp_minimize(function(x) stop(mine), c(0, 0))), mine)
+  expect_identical(error_of(absp_minimize(rosenbrock, c(0, 0), function(x) stop(mine))), mine)
+  expect_error(absp_minimize(function(x) x, 1:2), "f must return 1 numbers, not 2")
+  expect_error(absp_minimize(rosenbrock, 1:2, function(x) 1), "gradient must return 2 numbers, not 1")
+  expect_error(absp_minimize(rosenbrock, 1:2, 3), "gradient must be a function")
+  expect_error(absp_minimize(rosenbrock, 1:2, A = t(c(1, 1))), "together")
+  expect_error(absp_minimize(rosenbrock, 1:2, C = matrix(1), d = 1), "C must have 2 columns")
+  expect_error(absp_minimize(rosenbrock, 1:2, tol = 0), "tol")
 })

@@ -12,6 +12,7 @@ one of the classes below, so that \code{\link[=tryCatch]{tryCatch()}} can tell t
    Class \tab Meaning \cr
    \code{absp_incompatible} \tab the equations, or the constraints, contradict each other \cr
    \code{absp_no_integer_solution} \tab there are real solutions, but no integer one; it is also \code{absp_incompatible} \cr
+   \code{absp_unbounded} \tab the objective decreases without limit: there is no minimum \cr
    \code{absp_singular} \tab the minimiser does not exist or is not unique \cr
    \code{absp_not_positive_definite} \tab the matrix is not positive definite \cr
    \code{absp_not_converged} \tab the iteration stopped before reaching the tolerance \cr

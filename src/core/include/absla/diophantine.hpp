@@ -147,11 +147,23 @@ public:
         for (const IntegerVector& h : rows_) largest_ = std::max(largest_, max_bits(h));
         p = std::move(rows_[k]);
         rows_.erase(rows_.begin() + std::ptrdiff_t(k));
-        if (reduction_ == Reduction::EveryStep) {
-            lll_reduce(rows_);
-            shorten({&p}, rows_);
+        if (reduction_ == Reduction::EveryStep && !rows_.empty()) {
+            detail::IntegerGramSchmidt g(rows_);
+            detail::lll_reduce(g);
+            detail::shorten(p, g);
+            d_ = std::move(g.d);                             // for `shorten`: computing them again costs as much as LLL
+            lambda_ = std::move(g.lambda);
         }
         return true;
+    }
+    // With Reduction::EveryStep: makes v short by subtracting vectors of the basis.  To be called after `add` has returned
+    // true and before basis() is changed.
+    void shorten(IntegerVector& v) {
+        if (rows_.empty()) return;
+        detail::IntegerGramSchmidt g(rows_, std::move(d_), std::move(lambda_));
+        detail::shorten(v, g);
+        d_ = std::move(g.d);
+        lambda_ = std::move(g.lambda);
     }
     // Rows of the basis, n - rank of them.
     std::vector<IntegerVector>& basis() { return rows_; }
@@ -160,6 +172,8 @@ public:
 
 private:
     std::vector<IntegerVector> rows_;
+    std::vector<BigInt> d_;                                  // Gram-Schmidt numbers of rows_ (lattice_reduction.hpp)
+    std::vector<std::vector<BigInt>> lambda_;
     GcdRule rule_;
     Reduction reduction_;
     std::size_t largest_ = 1;
@@ -217,7 +231,7 @@ inline DiophantineResult solve_diophantine(const IntegerMatrix& A, const Integer
         }
         subtract_multiple(x, alpha, p);
         r.largest_bits = std::max(r.largest_bits, max_bits(x));
-        if (options.reduction == Reduction::EveryStep) shorten({&x}, H.basis());
+        if (options.reduction == Reduction::EveryStep) H.shorten(x);
     }
     if (options.reduction == Reduction::Final) {
         lll_reduce(H.basis());

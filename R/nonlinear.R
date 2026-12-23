@@ -1,5 +1,5 @@
-# Nonlinear equations and nonlinear least squares.  The C code calls the functions `value`, `derivative` and
-# `residual` defined here, which check what the functions of the user return.
+# Nonlinear equations, nonlinear least squares, minimum of a function under linear constraints.  The C code calls the
+# functions `value`, `derivative`, `residual` and `slope` defined here, which check what the functions of the user return.
 
 as_function <- function(x, name) if (is.function(x)) x else wrong("%s must be a function", name)
 
@@ -28,7 +28,8 @@ as_start <- function(x0) {
 #'   `componentwise = TRUE`, `jacobian(i, x)` returns row `i`. When it is `NULL`, derivatives are replaced by differences.
 #' @param method `"implicit_lu"` is Brown's method, `"huang"` Brent's one; `"newton"` is there for comparison.
 #'   `"quasi_newton"` computes the derivatives once and then corrects them: the cheapest iterations, but it fails more
-#'   often from a poor starting point.
+#'   often from a poor starting point. With `componentwise = FALSE` it takes all the equations at the same point
+#'   (Broyden's method).
 #' @param componentwise See `f`.
 #' @param safeguards Orders the equations by nonlinearity and shortens the steps so that `f` decreases. Without them the
 #'   methods are those published, unpredictable far from a solution.
@@ -148,5 +149,76 @@ absp_nonlinear_lstsq <- function(f, x0, jacobian = NULL, jvp = NULL, method = "p
     evaluations = answer$evaluations
   )
   check_status(answer, result)
+  result
+}
+
+#' Minimum of a smooth function under linear constraints
+#'
+#' Minimises `f(x)`, a smooth function of `n` unknowns, subject to `A x = b` and `C x <= d`, by an active-set method. The
+#' directions are given by Xia's form of the ABS matrix, with quasi-Newton (BFGS) updates. The point found is stationary,
+#' usually a *local* minimum. For a quadratic `f` use [absp_qp()].
+#'
+#' Unlike [stats::constrOptim()], it accepts equations and a starting point that does not satisfy the constraints.
+#'
+#' If `f` is not defined at a point it may return `NaN`: the step is then shortened, and `gradient` is not called there.
+#'
+#' @inheritParams absp_qp
+#' @param f Function: `f(x)` returns a number.
+#' @param x0 Starting point, a vector of `n` elements. Its names, if any, are also given to the `x` that `f` receives. If it
+#'   does not satisfy the constraints, the nearest point that does is used.
+#' @param gradient Function: `gradient(x)` returns the `n` derivatives. When it is `NULL` they are replaced by differences,
+#'   `2 n + 1` calls of `f` per point, which leave the constraints by up to `1e-5` of the largest `|x_j|`. Otherwise `f` is
+#'   called only at points that satisfy the constraints, apart from rounding errors.
+#' @param tol The point is stationary when the largest element of `gradient(x) + A'y + C'z` is below `tol` times that of
+#'   the gradient, or when the decrease of `f` still expected is below `tol^2 |f|`.
+#' @param max_iter Largest number of iterations. The default, `NULL`, is `200 + 20 (n + k)`, with `k` inequalities.
+#' @return A list with elements
+#'   \item{x}{the minimiser}
+#'   \item{y}{multipliers of the equations}
+#'   \item{z}{multipliers of the inequalities: never negative, zero where `C x < d`}
+#'   \item{value}{`f(x)`}
+#'   \item{iterations}{iterations performed}
+#'   \item{evaluations}{calls of `f`}
+#'
+#'   The multipliers satisfy `gradient(x) + A'y + C'z = 0`.
+#' @section Errors:
+#' `absp_incompatible`: no point satisfies the constraints; [absp_feasible()] gives a proof. `absp_unbounded`: `f`
+#' decreases without limit starting from the `x` in the `result` of the error. `absp_not_converged`: the `result` is the last
+#' point, and the message says why the method stopped. See [absp_errors]. An error raised by `f` or `gradient` reaches
+#' the caller unchanged.
+#' @examples
+#' # The largest entropy of three probabilities with mean 2.5
+#' absp_minimize(
+#'   function(p) sum(p * log(p)), c(0.2, 0.2, 0.6), function(p) log(p) + 1,
+#'   A = rbind(1, 1:3), b = c(1, 2.5),
+#'   C = -diag(3), d = rep(-1e-9, 3) # p >= 1e-9, so that the logarithm exists
+#' )
+#' @export
+absp_minimize <- function(f, x0, gradient = NULL, A = NULL, b = NULL, C = NULL, d = NULL, tol = 1e-7, max_iter = NULL) {
+  as_function(f, "f")
+  start <- as_start(x0)
+  n <- length(start$x)
+  equations <- as_constraints(A, b, n, c("A", "b"))
+  inequalities <- as_constraints(C, d, n, c("C", "d"))
+  value <- function(x, unused) {
+    names(x) <- start$names
+    as_values(f(x), "f", 1L)
+  }
+  slope <- if (!is.null(gradient)) {
+    as_function(gradient, "gradient")
+    function(x, unused) {
+      names(x) <- start$names
+      as_values(gradient(x), "gradient", n)
+    }
+  }
+  answer <- .Call(
+    bind_minimize, value, slope, equations[[1]], equations[[2]], inequalities[[1]], inequalities[[2]], start$x,
+    as_positive(tol), as_limit(max_iter)
+  )
+  result <- list(
+    x = with_names(answer$x, start$names), y = answer$y, z = answer$z, value = answer$value,
+    iterations = answer$iterations, evaluations = answer$evaluations
+  )
+  check_status(answer, if (answer$status != 1L) result) # without a feasible point there is nothing to return
   result
 }

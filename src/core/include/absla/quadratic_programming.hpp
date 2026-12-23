@@ -39,7 +39,7 @@ struct LinearConstraints {
 };
 
 struct QpOptions {
-    double tol = 1e-10;       // violation accepted, for rows of norm 1, relative to 1 + |b_i| + |x|
+    double tol = 1e-10;       // violation accepted, for rows of norm 1, relative to |b_i| + |x|
     double dep_tol = 1e-10;   // dependence test of the ABS steps
     std::size_t max_iter = 0; // 0 = 50 + 20 (rows + n)
 };
@@ -75,6 +75,13 @@ struct UnitRows {
         }
     }
     double slack(std::size_t i, const Vector& x) const { return dot(A.row(i), x.data(), A.cols) - b[i]; }
+    // All of them together: A x - b.
+    Vector slacks(const Vector& x) const {
+        Vector s(A.rows);
+        for (std::size_t i = 0; i < A.rows; ++i) s[i] = -b[i];
+        add_product(1.0, A.data.data(), A.rows, A.cols, A.cols, x.data(), s.data());
+        return s;
+    }
     // The violation (>= 0) of row i.
     double violation(std::size_t i, const Vector& x) const {
         const double s = slack(i, x);
@@ -87,6 +94,10 @@ inline double max_abs(const Vector& v) {
     for (double t : v) m = std::max(m, std::fabs(t));
     return m;
 }
+
+// The violation that rounding errors alone can cause, relative to the largest point met on the way: x is a sum of
+// terms of that size, also when it ends near zero.
+constexpr double kPathRounding = 64 * std::numeric_limits<double>::epsilon();
 
 // The dual method.  `xia` must hold no row; on return it holds the rows of result.active.
 inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRows& c, const QpOptions& opt) {
@@ -102,7 +113,35 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
     out.x = xia.apply(g);                   // unconstrained minimum  -G^{-1} g
     for (double& v : out.x) v = -v;
     Vector& x = out.x;
-    auto accepted = [&](std::size_t i) { return opt.tol * (1 + std::fabs(c.b[i]) + max_abs(x)); };
+    double reach = max_abs(x);              // largest |x_j| met so far
+    // Every term is proportional to the data: multiplying b and g by a number does not change the answer.  A
+    // constant here (it was 1) would accept any violation when the data are very small.
+    auto accepted = [&](std::size_t i) {
+        return opt.tol * (std::fabs(c.b[i]) + max_abs(x)) + kPathRounding * reach;
+    };
+
+    // x once more from the explicit formula  x = S^T b - H g, without the errors of the path, which are relative
+    // to `reach`.  Then one correction S^T (b - A x) puts it back on the rows held.
+    auto explicit_point = [&](Vector& y) {
+        Vector bw(held.size());
+        for (std::size_t j = 0; j < held.size(); ++j) bw[j] = sign[held[j]] * c.b[held[j]];
+        y = xia.particular_solution(bw);
+        const Vector Hg = xia.apply(g);
+        const double size = std::max(max_abs(y), max_abs(Hg));
+        for (std::size_t j = 0; j < n; ++j) y[j] -= Hg[j];
+        for (std::size_t j = 0; j < held.size(); ++j) bw[j] = -sign[held[j]] * c.slack(held[j], y);
+        const Vector correction = xia.particular_solution(bw);
+        for (std::size_t j = 0; j < n; ++j) y[j] += correction[j];
+        return size;                        // the size of the terms summed
+    };
+    // The path may pass far from the solution, above all when G is ill conditioned.  Then its rounding errors are
+    // large for the point reached, and a constraint satisfied exactly would look violated, or the opposite.
+    auto forget_path = [&] {
+        if (!(reach > 100 * max_abs(x))) return;
+        Vector y;
+        const double size = explicit_point(y);
+        if (std::isfinite(size) && size < reach) x = y, reach = std::max(size, max_abs(x));
+    };
 
     // Bring constraint p in.  Returns false if the problem has no feasible point.
     auto bring_in = [&](std::size_t p) {
@@ -133,6 +172,7 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
                 std::fill(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(k), 0.0);
                 const Vector z = xia.apply_J(d);             // z = H a, the ABS vector
                 for (std::size_t j = 0; j < n; ++j) x[j] += t * z[j];
+                reach = std::max(reach, max_abs(x));
             }
             for (std::size_t j = 0; j < k; ++j) u[j] -= t * r[j];
             up += t;
@@ -153,16 +193,18 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
     };
 
     bool feasible = true;
-    for (std::size_t i = 0; i < c.equalities && feasible; ++i) feasible = bring_in(i);
+    for (std::size_t i = 0; i < c.equalities && feasible; ++i) feasible = bring_in(i), forget_path();
     while (feasible && out.iterations < limit) {
         std::size_t worst = m;
         double most = 0;
+        const Vector slack = c.slacks(x);
         for (std::size_t i = c.equalities; i < m; ++i) {
-            const double v = in[i] ? 0.0 : c.violation(i, x);
+            const double v = in[i] ? 0.0 : -slack[i];
             if (v > most && v > accepted(i)) most = v, worst = i;
         }
         if (worst == m) break;                               // nothing violated: optimal
         feasible = bring_in(worst);
+        forget_path();
     }
     if (!feasible) {
         out.status = QpResult::Status::Infeasible;
@@ -170,18 +212,16 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
     }
     if (out.iterations >= limit) out.status = QpResult::Status::IterationLimit;
 
-    // The final x once more from the explicit formula x = S^T b - H g, free of the errors of the
-    // path.  It is kept only if it satisfies the constraints as well.
-    Vector bw(held.size());
-    for (std::size_t j = 0; j < held.size(); ++j) bw[j] = sign[held[j]] * c.b[held[j]];
-    Vector fresh = xia.particular_solution(bw);
-    const Vector Hg = xia.apply(g);
-    for (std::size_t j = 0; j < n; ++j) fresh[j] -= Hg[j];
+    // The final x from the explicit formula too.  It is kept only if it satisfies the constraints as well.
+    Vector fresh;
+    explicit_point(fresh);
     bool good = true;
     for (std::size_t i = 0; i < m && good; ++i) good = c.violation(i, fresh) <= accepted(i);
     if (good) x = fresh;
-    for (std::size_t j = 0; j < held.size(); ++j)
-        out.lambda[held[j]] = sign[held[j]] * u[j] / c.length[held[j]];
+    for (std::size_t j = 0; j < held.size(); ++j) {
+        const std::size_t i = held[j];                       // rounding can leave -1e-16 instead of zero
+        out.lambda[i] = (i < c.equalities ? sign[i] * u[j] : std::max(u[j], 0.0)) / c.length[i];
+    }
     return out;
 }
 }  // namespace detail

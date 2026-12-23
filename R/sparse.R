@@ -158,8 +158,9 @@ absp_krylov <- function(A, b, method, At = NULL, n = NULL, tol = 1e-8, max_iter 
 #' Sparse quadratic programming with few equality constraints
 #'
 #' Minimises `1/2 x'G x - g'x` subject to `C x = c`, for many unknowns and **few** constraints. Note the **minus** sign
-#' before `g`, as in [absp_kkt()]. The method is the conjugate gradient one, projected on the constraints by Huang's
-#' method. Besides the matrices it stores about `2 k n` numbers, for `k` constraints.
+#' before `g`, as in [absp_kkt()]. The method is the conjugate gradient one, preconditioned by an incomplete Cholesky
+#' factorization of `G` when there is one, and projected on the constraints by Huang's method. Besides the matrices it
+#' stores about `k n` numbers, for `k` constraints, and as many as the nonzeros of `G`.
 #'
 #' @param G Matrix `n` x `n`, symmetric and positive definite on the null space of `C`: any matrix of the package
 #'   Matrix, or an ordinary one.

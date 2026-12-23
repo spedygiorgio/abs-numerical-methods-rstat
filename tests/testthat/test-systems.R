@@ -126,12 +126,49 @@ test_that("wrong arguments", {
     expect_error(f(I, t(1:2)), "b must have 2 rows, not 1")
     expect_error(f(cbind(c(1, 0), c(NA, 1)), 1:2), "A contains NA")
     expect_error(f(I, c(1, Inf)), "b contains NA, NaN or inf")
-    expect_error(f(I * 1i, 1:2), "complex")
     expect_error(f(I, c("1", "2")), "real numbers")
     expect_error(f(I, factor(1:2)), "factor")
     expect_error(f(I, 1:2, dep_tol = -1), "dep_tol")
     expect_error(f(I, 1:2, dep_tol = c(1, 2)), "dep_tol")
   }
+})
+
+test_that("complex matrices", {
+  set.seed(7)
+  random <- function(m, n) matrix(complex(real = rnorm(m * n), imaginary = rnorm(m * n)), m, n)
+  for (s in list(c(1, 1, 1), c(70, 70, 70), c(90, 40, 40), c(40, 90, 40), c(60, 50, 20))) {
+    m <- s[1]
+    n <- s[2]
+    r <- s[3]
+    A <- random(m, r) %*% random(r, n)
+    s <- svd(A)
+    keep <- seq_len(r)
+    inverse <- s$v[, keep, drop = FALSE] %*% (Conj(t(s$u[, keep, drop = FALSE])) / s$d[keep])
+    b <- A %*% random(n, 2)
+    for (f in list(absp_solve, absp_minnorm, absp_lstsq)) {
+      found <- f(A, b)
+      expect_equal(found$rank, r)
+      expect_lt(max(Mod(A %*% found$x - b)), 1e-7)
+      expect_identical(f(A, b[, 1])$x, f(A, b[, 1, drop = FALSE])$x[, 1])
+    }
+    expect_lt(max(Mod(absp_minnorm(A, b)$x - inverse %*% b)), 1e-7)
+    noisy <- random(m, 1)
+    expect_lt(max(Mod(absp_lstsq(A, noisy)$x - inverse %*% noisy)), 1e-7)
+    if (r < m) expect_error(absp_solve(A, noisy), class = "absp_incompatible")
+    Z <- absp_nullspace(A)
+    expect_equal(absp_rank(A), r)
+    expect_equal(dim(Z), c(n, n - r))
+    expect_lt(max(Mod(A %*% Z), 0), 1e-8) # nothing is conjugated
+  }
+  # One complex argument is enough.
+  I <- diag(2)
+  expect_equal(absp_solve(I, c(1i, 2))$x, c(1i, 2))
+  expect_equal(absp_solve(I * 1i, 1:2)$x, c(-1i, -2i))
+  expect_equal(absp_solve(data.frame(p = c(1i, 0), q = 0:1), 1:2)$x, c(p = -1i, q = 2 + 0i))
+  expect_error(absp_solve(I * 1i, c(1, NA)), "b contains NA")
+  # The other functions are for real numbers.
+  expect_error(absp_lstsq_refined(I * 1i, 1:2), "complex")
+  expect_error(absp_kkt(I * 1i, 1:2), "complex")
 })
 
 # Hilbert matrix multiplied by a common multiple of its denominators: integers, exact in a double.

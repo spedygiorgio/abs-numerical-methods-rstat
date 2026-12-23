@@ -16,6 +16,7 @@
 #' | [absp_sparse_solve()] | `A x = b` for a sparse matrix of any shape and rank |
 #' | [absp_krylov()] | iterative methods: CG, GMRES, LSQR, Craig and their ABS forms |
 #' | [absp_sparse_kkt()] | sparse quadratic programming with few equality constraints |
+#' | [absp_minimize()] | minimum of a smooth function under linear constraints |
 #' | [absp_nonlinear()] | systems of nonlinear equations |
 #' | [absp_nonlinear_lstsq()] | nonlinear least squares |
 #' | [absp_isolve()] | all the integer solutions of `A x = b`, exact |

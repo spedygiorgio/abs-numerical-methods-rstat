@@ -4,15 +4,22 @@
 solve_system <- function(method, A, b, dep_tol = NULL, res_tol = NULL) {
   unknowns <- colnames(A)
   sides <- colnames(b)
-  A <- as_real_matrix(A, "A")
+  complex <- method != 3L && any_complex(A, b)
+  A <- as_real_matrix(A, "A", complex = complex)
   # A vector is treated as a matrix of one column, and x is returned as a vector.
   one <- length(dim(b)) != 2L
   B <- if (one) {
-    matrix(as_real_vector(b, "b", nrow(A)), nrow(A), 1L)
+    matrix(as_real_vector(b, "b", nrow(A), complex), nrow(A), 1L)
   } else {
-    as_real_matrix(b, "b", rows = nrow(A))
+    as_real_matrix(b, "b", rows = nrow(A), complex = complex)
   }
-  answer <- .Call(bind_system, method, A, B, as_tolerance(dep_tol, "dep_tol"), as_tolerance(res_tol, "res_tol"))
+  dep_tol <- as_tolerance(dep_tol, "dep_tol")
+  res_tol <- as_tolerance(res_tol, "res_tol")
+  answer <- if (complex) {
+    .Call(bind_complex_system, method, A, B, dep_tol, res_tol)
+  } else {
+    .Call(bind_system, method, A, B, dep_tol, res_tol)
+  }
   x <- answer$x
   if (one) dim(x) <- NULL else if (!is.null(sides)) colnames(x) <- sides
   result <- list(x = with_names(x, unknowns), rank = answer$rank)
@@ -30,6 +37,8 @@ solve_system <- function(method, A, b, dep_tol = NULL, res_tol = NULL) {
 #' Unlike in [solve()], a rectangular or singular matrix is not an error. When the system has many solutions,
 #' `absp_solve()` returns a *basic* one, with at least `n - rank` zeros. If you expect a unique solution, check
 #' that `rank` equals the number of unknowns.
+#'
+#' `A` and `b` may be complex, here and in [absp_lstsq()] and [absp_nullspace()]. If one of them is, so is `x`.
 #'
 #' @param A Matrix with `m` rows (equations) and `n` columns (unknowns).
 #' @param b Right-hand side: a vector of `m` elements, or a matrix with one right-hand side per column.
@@ -89,6 +98,7 @@ absp_lstsq <- function(A, b, dep_tol = NULL) solve_system(2L, A, b, dep_tol)
 #' [qr.solve()], grows with the condition number of `A`. Here the solution is corrected with residuals computed
 #' in twice the working precision (iterative refinement), and stays accurate up to a condition number of about
 #' `1e14`. A square matrix gives the solution of `A x = b`; with fewer rows than columns `x` has minimum norm.
+#' Real numbers only.
 #'
 #' The digits are correct *for the numbers stored in* `A` *and* `b`. If these are measurements, or if they were
 #' rounded, the error that this causes in `x` remains.
@@ -116,7 +126,8 @@ absp_lstsq_refined <- function(A, b, dep_tol = NULL) solve_system(3L, A, b, dep_
 #' All the solutions of `A x = b` are `absp_solve(A, b)$x + Z %*% t`, for any vector `t`. The basis is not
 #' orthogonal: it contains an identity matrix in the rows of the unknowns that can be chosen freely.
 #'
-#' `absp_rank()` gives the numerical rank, as found by the implicit LX algorithm.
+#' `absp_rank()` gives the numerical rank, as found by the implicit LX algorithm. For a complex matrix nothing is
+#' conjugated in `A Z = 0`.
 #'
 #' @inheritParams absp_solve
 #' @return A matrix with `n` rows, possibly with no columns, and an integer.
@@ -128,7 +139,7 @@ absp_lstsq_refined <- function(A, b, dep_tol = NULL) solve_system(3L, A, b, dep_
 #' @export
 absp_nullspace <- function(A, dep_tol = NULL) {
   unknowns <- colnames(A)
-  A <- as_real_matrix(A, "A")
+  A <- as_real_matrix(A, "A", complex = any_complex(A))
   answer <- .Call(bind_nullspace, A, as_tolerance(dep_tol, "dep_tol"), TRUE)
   check_status(answer)
   # The C function wants room for n columns, although it writes only n - rank of them.
@@ -138,7 +149,7 @@ absp_nullspace <- function(A, dep_tol = NULL) {
 #' @rdname absp_nullspace
 #' @export
 absp_rank <- function(A, dep_tol = NULL) {
-  answer <- .Call(bind_nullspace, as_real_matrix(A, "A"), as_tolerance(dep_tol, "dep_tol"), FALSE)
+  answer <- .Call(bind_nullspace, as_real_matrix(A, "A", complex = any_complex(A)), as_tolerance(dep_tol, "dep_tol"), FALSE)
   check_status(answer)
   answer$rank
 }

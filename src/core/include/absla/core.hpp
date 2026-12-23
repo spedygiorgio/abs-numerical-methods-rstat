@@ -60,6 +60,7 @@
 #include <string>
 #include <vector>
 
+#include "level2.hpp"
 #include "matrix.hpp"
 
 namespace absla {
@@ -198,11 +199,11 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
 
     // y = H x   and   y = H^T x   (dense products), with optional reprojection.
     auto Hmul = [&](const Vector& x) {
-        Vector y(n);
-        for (std::size_t k = 0; k < n; ++k) y[k] = dot(H.row(k), x.data(), n);
+        Vector y(n, 0.0);
+        detail::add_product(1.0, H.data.data(), n, n, n, x.data(), y.data());
         for (int t = 0; t < opt.reprojections; ++t) {  // y <- H y : removes rounding errors
-            Vector y2(n);
-            for (std::size_t k = 0; k < n; ++k) y2[k] = dot(H.row(k), y.data(), n);
+            Vector y2(n, 0.0);
+            detail::add_product(1.0, H.data.data(), n, n, n, y.data(), y2.data());
             y = std::move(y2);
         }
         return y;
@@ -210,6 +211,12 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
     auto HTmul = [&](const Vector& x) {
         auto once = [&](const Vector& in) {
             Vector y(n, 0.0);
+            std::size_t nonzeros = 0;                  // often x is a unit vector: then only one row of H is needed
+            for (double t : in) nonzeros += t != 0.0;
+            if (4 * nonzeros > n) {
+                detail::add_product_T(1.0, H.data.data(), n, n, n, in.data(), y.data());
+                return y;
+            }
             for (std::size_t k = 0; k < n; ++k) {
                 const double xk = in[k];
                 if (xk == 0.0) continue;
@@ -226,7 +233,8 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
     // `step` counts equations looked at (0-based), including skipped redundant ones.
     for (std::size_t step = 0; step < m && res.rank < steps; ++step) {
         // residual of the full system at the current point
-        for (std::size_t k = 0; k < m; ++k) r[k] = dot(A.row(k), res.x.data(), n) - b[k];
+        for (std::size_t k = 0; k < m; ++k) r[k] = -b[k];
+        detail::add_product(1.0, A.data.data(), m, n, n, res.x.data(), r.data());
         s.clear();
         p.clear();
 
@@ -288,12 +296,9 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
             res.message = "condition w_i^T H_i A^T v_i != 0 violated (bad choice of w_i)";
             break;
         }
-        for (std::size_t k = 0; k < n; ++k) {
-            const double f = s[k] / ws;
-            if (f == 0.0) continue;
-            double* Hk = H.row(k);
-            for (std::size_t c = 0; c < n; ++c) Hk[c] -= f * q[c];
-        }
+        Vector f = s;
+        for (double& t : f) t /= ws;
+        detail::add_outer(-1.0, f.data(), q.data(), H.data.data(), n, n, n);
 
         res.P.push_back(p);
         res.V.push_back(v);

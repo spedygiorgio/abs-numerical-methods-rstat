@@ -23,6 +23,7 @@ As \code{\link[=absp_lstsq]{absp_lstsq()}}, for a matrix of full rank. The error
 \code{\link[=qr.solve]{qr.solve()}}, grows with the condition number of \code{A}. Here the solution is corrected with residuals computed
 in twice the working precision (iterative refinement), and stays accurate up to a condition number of about
 \code{1e14}. A square matrix gives the solution of \verb{A x = b}; with fewer rows than columns \code{x} has minimum norm.
+Real numbers only.
 }
 \details{
 The digits are correct \emph{for the numbers stored in} \code{A} \emph{and} \code{b}. If these are measurements, or if they were

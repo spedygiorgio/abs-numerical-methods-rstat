@@ -81,6 +81,7 @@
 #include <vector>
 
 #include "core.hpp"
+#include "level2.hpp"
 
 namespace absla {
 
@@ -163,10 +164,13 @@ inline double sd_scale(const Vector& f, const Matrix& S) {
 }
 // F S F^T, made exactly symmetric.  F has one row per component.
 inline Matrix sandwich(const Matrix& F, const Matrix& S) {
-    const Matrix FS = matmul(F, S);
+    Matrix FS(F.rows, S.cols);                               // S is symmetric
+    for (std::size_t i = 0; i < F.rows; ++i) add_product(1.0, S.data.data(), S.rows, S.cols, S.cols, F.row(i), FS.row(i));
     Matrix C(F.rows, F.rows);
     for (std::size_t i = 0; i < F.rows; ++i)
-        for (std::size_t j = 0; j <= i; ++j) C(i, j) = C(j, i) = dot(FS.row(i), F.row(j), F.cols);
+        add_product(1.0, F.data.data(), i + 1, F.cols, F.cols, FS.row(i), C.row(i));
+    for (std::size_t i = 0; i < F.rows; ++i)
+        for (std::size_t j = 0; j < i; ++j) C(j, i) = C(i, j);
     return C;
 }
 
@@ -250,10 +254,14 @@ inline StochasticResult solve_stochastic(const Matrix& A, const NormalLaw& eta, 
         const Vector& v = (*all_v)[step];
         const Vector u = matTvec(A, v);
         // tau = f_start . xi_1 + f_eta . eta
-        const Vector uG = matTvec(G, u);
+        Vector uG(m, 0.0);
+        detail::add_product_T(1.0, G.data.data(), n, m, m, u.data(), uG.data());
         Vector f_eta = uG, f_start;
         for (std::size_t j = 0; j < m; ++j) f_eta[j] -= v[j];
-        if (C1.rows) f_start = matTvec(M, u);
+        if (C1.rows) {
+            f_start.assign(n, 0.0);
+            detail::add_product_T(1.0, M.data.data(), n, n, n, u.data(), f_start.data());
+        }
         const double tau_var = detail::variance(f_eta, S) + detail::variance(f_start, C1);
 
         if (next_dependent < g.dependent_steps.size() && g.dependent_steps[next_dependent] == step) {
@@ -291,13 +299,9 @@ inline StochasticResult solve_stochastic(const Matrix& A, const NormalLaw& eta, 
 
         for (double& t : f_eta) t /= up;                     // from tau to alpha
         for (double& t : f_start) t /= up;
-        for (std::size_t k = 0; k < n; ++k) {                 // xi <- xi - alpha p
-            res.law.mean[k] -= st.alpha_mean * p[k];
-            if (p[k] == 0.0) continue;
-            double* Gk = G.row(k);
-            for (std::size_t j = 0; j < m; ++j) Gk[j] -= p[k] * f_eta[j];
-            for (std::size_t j = 0; j < f_start.size(); ++j) M(k, j) -= p[k] * f_start[j];
-        }
+        for (std::size_t k = 0; k < n; ++k) res.law.mean[k] -= st.alpha_mean * p[k];   // xi <- xi - alpha p
+        detail::add_outer(-1.0, p.data(), f_eta.data(), G.data.data(), n, m, m);
+        if (C1.rows) detail::add_outer(-1.0, p.data(), f_start.data(), M.data.data(), n, n, n);
         alpha_eta.push_back(std::move(f_eta));
         alpha_start.push_back(std::move(f_start));
         ++res.rank;

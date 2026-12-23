@@ -27,7 +27,8 @@ receives. If the method fails, another starting point may work.}
 
 \item{method}{\code{"implicit_lu"} is Brown's method, \code{"huang"} Brent's one; \code{"newton"} is there for comparison.
 \code{"quasi_newton"} computes the derivatives once and then corrects them: the cheapest iterations, but it fails more
-often from a poor starting point.}
+often from a poor starting point. With \code{componentwise = FALSE} it takes all the equations at the same point
+(Broyden's method).}
 
 \item{componentwise}{See \code{f}.}
 

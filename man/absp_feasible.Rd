@@ -19,7 +19,7 @@ absp_feasible(
 
 \item{C, d}{The inequalities \verb{C x <= d}, in the same form. Write \verb{a'x >= beta} as \verb{-a'x <= -beta}.}
 
-\item{tol}{Violation accepted, for rows scaled to norm 1, relative to \verb{1 + |right-hand side| + max|x|}.}
+\item{tol}{Violation accepted, for rows scaled to norm 1, relative to \verb{|right-hand side| + max|x|}.}
 
 \item{dep_tol}{As in \code{\link[=absp_solve]{absp_solve()}}, for the constraints. The default, \code{NULL}, is \code{1e-10}.}
 

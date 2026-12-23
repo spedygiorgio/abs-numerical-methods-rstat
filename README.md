@@ -1,7 +1,7 @@
 # abspack
 
 The **ABS (Abaffy-Broyden-Spedicato) methods** for R: linear systems of any shape and rank, least squares, null spaces,
-sparse and iterative methods, nonlinear equations, quadratic and linear programming, linear inequalities, integer systems,
+sparse and iterative methods, nonlinear equations and optimisation, quadratic and linear programming, linear inequalities, integer systems,
 and systems whose equations arrive one at a time and can change. The package contains the compiled library ABSPACK 2, calls it through its C interface, and depends on no
 other package.
 
@@ -64,6 +64,7 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 | `absp_sparse_solve(A, b)` | `A x = b`, sparse `A` (package Matrix) of any shape and rank | `x, rank` |
 | `absp_krylov(A, b, method)` | iterative: `"cg"`, `"gmres"`, `"lsqr"`, `"craig"` and the ABS forms `"abs-cg"`...; `A` may be a function | `x, iterations, residual, history` |
 | `absp_sparse_kkt(G, g, C, c)` | as `absp_kkt`, for sparse matrices and few constraints | `x, multipliers, rank, iterations` |
+| `absp_minimize(f, x0, gradient, A, b, C, d)` | minimise a smooth `f(x)` with `A x = b`, `C x <= d`; gradient optional | `x, y, z, value, iterations, evaluations` |
 | `absp_nonlinear(f, x0, jacobian)` | `f(x) = 0`, n equations in n unknowns; derivatives optional | `x, residual, iterations, evaluations` |
 | `absp_nonlinear_lstsq(f, x0, jacobian)` | minimise the sum of the squares of `f(x)` | `x, sum_squares, iterations, evaluations` |
 | `absp_isolve(A, b)` | all the integer solutions of `A x = b`, exact | `x, nullspace, rank` |
@@ -76,6 +77,7 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 
 * the functions have the prefix `absp_`, because `solve` and `rank` would hide those of base R;
 * equations and rows are counted from 1;
+* there is no single precision, which R does not have; complex matrices are accepted by the same functions;
 * in `absp_krylov()` an operator is given by two functions, `A` and `At`, instead of an object;
 * the exceptions are errors with a class, such as `absp_incompatible`, for `tryCatch()`: see `?absp_errors`;
 * integers too large for R are texts with all the digits, which `gmp::as.bigz()` turns into numbers.
