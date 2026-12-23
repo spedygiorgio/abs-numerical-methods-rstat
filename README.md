@@ -96,6 +96,12 @@ The calls to the library are in `src/bindings.c`; checks of the arguments, error
 that begin with `#'`, run `roxygen2::roxygenise()`, which writes `man/` and `NAMESPACE`. The first two numbers of the version
 are those of the library.
 
+## Checks and releases
+
+`R-CMD-check` runs on every pull request and push to `main`; NOTEs not listed in `cran-comments.md` block `feat` and
+`fix` commits. `R-CMD-check-macos` is informational. To build the files to submit to CRAN, run Actions > `cran-release` >
+"Run workflow" on `main`: it uploads the tarball, its MD5, the check logs and a draft of `cran-comments.md`.
+
 ## Licence
 
 Apache 2.0.
