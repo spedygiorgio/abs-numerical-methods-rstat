@@ -34,7 +34,7 @@ triangle, a chemical reaction. Its source is [vignettes/abspack.Rmd](vignettes/a
 
 ## Installation
 
-The package is not on CRAN. It needs R 4.0 or later and a C++17 compiler (on Windows
+The package is not on CRAN. It needs R 4.1 or later and a C++17 compiler (on Windows
 [Rtools](https://cran.r-project.org/bin/windows/Rtools/), on macOS the command line tools of Xcode):
 
 ```r

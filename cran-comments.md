@@ -1,6 +1,6 @@
 ## Test environments
 
-GitHub Actions: Ubuntu (R release, devel, oldrel-1, 4.0), Windows (R release, devel), macOS (R release).
+GitHub Actions: Ubuntu (R release, devel, oldrel-1, 4.1), Windows (R release, devel), macOS (R release).
 
 ## R CMD check results
 
