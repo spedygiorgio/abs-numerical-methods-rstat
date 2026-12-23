@@ -63,22 +63,12 @@
 //   computes the others from the table, whatever happened before: O(k^2).  Call it now and then.
 #pragma once
 #include "implicit_lx.hpp"
+#include "level2.hpp"
 
 namespace absla {
 
 namespace detail {
-// a^T b as eight partial sums.  In a single sum every addition waits for the previous one, and the compiler may not
-// change their order; eight of them can go on together, which is some times faster on long rows.
-inline double dot_unrolled(const double* a, const double* b, std::size_t n) {
-    double s[8] = {};
-    std::size_t j = 0;
-    for (; j + 8 <= n; j += 8)
-        for (std::size_t l = 0; l < 8; ++l) s[l] += a[j + l] * b[j + l];
-    double rest = 0;
-    for (; j < n; ++j) rest += a[j] * b[j];
-    return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])) + rest;
-}
-// The same for a^T b and for the size of its terms, sum |a_j b_j|.
+// a^T b as in level2.hpp, and the size of its terms, sum |a_j b_j|.
 inline double dot_unrolled(const double* a, const double* b, std::size_t n, double& size) {
     constexpr std::size_t width = 32;                       // loops long enough for compilers to vectorize them
     double s[width] = {}, t[width] = {}, p[width];
@@ -103,9 +93,9 @@ public:
     explicit IncrementalLx(std::size_t n, double dep_tol = 1e-10, double res_tol = 1e-8,
                            bool removable = false)
         : n_(n), dep_tol_(resolve_tol(dep_tol, n, n)), res_tol_(res_tol), removable_(removable), C_(n, n),
-          x_(n, 0.0), s_(n, 0.0), pk_(n, 0.0) {
+          x_(n, 0.0), s_(n, 0.0), pk_(n, 0.0), place_(n), owner_(n) {
         if (removable_) A_ = Matrix(n, n), Binv_ = Matrix(n, n);
-        for (std::size_t j = 0; j < n; ++j) free_.push_back(j);
+        for (std::size_t j = 0; j < n; ++j) free_.push_back(j), place_[j] = owner_[j] = j;
     }
 
     // Process the equation  a^T x = b.  Same formulas as one step of solve_implicit (Pivoting::Column).
@@ -113,12 +103,9 @@ public:
         const std::size_t T = piv_.size();
         const double na = norm(a, n_);
         // s = H a on the unused columns
-        for (std::size_t r : free_) {
-            double v = a[r];
-            const double* Cr = C_.row(r);
-            for (std::size_t t = 0; t < T; ++t) v += a[piv_[t]] * Cr[t];
-            s_[r] = v;
-        }
+        const Vector ap = at_pivots(a);
+        Vector sr = reduced(a, ap);                    // in the order of the rows of C
+        for (std::size_t j = 0; j < sr.size(); ++j) s_[owner_[j]] = sr[j];
         const double ri = dot(a, x_.data(), n_) - b;   // how much the equation is violated now
         if (norm_at(s_, free_) <= dep_tol_ * std::max(na, 1e-300)) {
             return detail::equation_holds(ri, b, na, norm(x_), res_tol_) ? Status::Redundant : Status::Incompatible;
@@ -130,30 +117,30 @@ public:
             if (std::fabs(s_[free_[q]]) > best) best = std::fabs(s_[free_[q]]), kpos = q;
         const std::size_t k = free_[kpos];
         const double sk = s_[k], alpha = ri / sk;
-        for (std::size_t t = 0; t < T; ++t) pk_[t] = C_(k, t);
+        std::copy(row_of(k), row_of(k) + T, pk_.begin());
         x_[k] -= alpha;
         for (std::size_t t = 0; t < T; ++t) x_[piv_[t]] -= alpha * pk_[t];
-        for (std::size_t r : free_) {
-            if (r == k) continue;
-            const double f = s_[r] / sk;
-            double* Cr = C_.row(r);
-            for (std::size_t t = 0; t < T; ++t) Cr[t] -= f * pk_[t];
-            Cr[T] = -f;
-        }
+        for (double& t : sr) t /= sk;                  // the row of k changes too, and is discarded below
+        detail::add_outer(-1.0, sr.data(), pk_.data(), C_.data.data(), sr.size(), T, n_);
+        for (std::size_t j = 0; j < sr.size(); ++j) C_(j, T) = -sr[j];
         if (removable_) {
             // The same exchange on B^{-1}.  With w = B^{-T} a_B the new equation reads
             // y_new = w^T y + s^T x_free;  solve it for x_k and substitute in the other rows.
             Vector w(T, 0.0);
-            for (std::size_t t = 0; t < T; ++t)
-                for (std::size_t j = 0; j < T; ++j) w[j] += a[piv_[t]] * Binv_(t, j);
-            for (std::size_t t = 0; t < T; ++t) {
-                const double f = pk_[t] / sk;
-                for (std::size_t j = 0; j < T; ++j) Binv_(t, j) -= f * w[j];
-                Binv_(t, T) = f;
-            }
+            detail::add_product_T(1.0, Binv_.data.data(), T, T, n_, ap.data(), w.data());
+            Vector f(T);
+            for (std::size_t t = 0; t < T; ++t) f[t] = Binv_(t, T) = pk_[t] / sk;
+            detail::add_outer(-1.0, f.data(), w.data(), Binv_.data.data(), T, T, n_);
             for (std::size_t j = 0; j < T; ++j) Binv_(T, j) = -w[j] / sk;
             Binv_(T, T) = 1.0 / sk;
             std::copy(a, a + n_, A_.row(T));
+        }
+        // The last row of C in use takes the place of that of k.
+        const std::size_t end = free_.size() - 1, hole = place_[k];
+        if (hole != end) {
+            std::copy(C_.row(end), C_.row(end) + T + 1, C_.row(hole));
+            owner_[hole] = owner_[end];
+            place_[owner_[hole]] = hole;
         }
         free_.erase(free_.begin() + static_cast<std::ptrdiff_t>(kpos));
         piv_.push_back(k);
@@ -205,24 +192,16 @@ public:
         // The quantities d, w, s, sigma of the header comment.
         Vector d(T, 0.0), w(T, 0.0);
         double sigma = 1.0, sigma_scale = 1.0;
-        for (std::size_t t = 0; t < T; ++t) {
-            const double vt = v[piv_[t]];
-            const double* Bt = Binv_.row(t);
-            d[t] = detail::dot_unrolled(Bt, u.data(), T);
-            for (std::size_t j = 0; j < T; ++j) w[j] += Bt[j] * vt;
-            sigma += vt * d[t];
-            sigma_scale += std::fabs(vt * d[t]);
-        }
+        const Vector vp = at_pivots(v.data());              // v on the pivot unknowns
+        detail::add_product(1.0, Binv_.data.data(), T, T, n_, u.data(), d.data());
+        detail::add_product_T(1.0, Binv_.data.data(), T, T, n_, vp.data(), w.data());
+        for (std::size_t t = 0; t < T; ++t) sigma += vp[t] * d[t], sigma_scale += std::fabs(vp[t] * d[t]);
         double best = -1;
         std::size_t kpos = 0;                               // k = free_[kpos]: the largest |s_k|
-        Vector vp(T);                                       // v on the pivot unknowns
-        for (std::size_t t = 0; t < T; ++t) vp[t] = v[piv_[t]];
-        for (std::size_t j = 0; j < free_.size(); ++j) {
-            const std::size_t r = free_[j];
-            const double value = v[r] + detail::dot_unrolled(C_.row(r), vp.data(), T);
-            s_[r] = value;
-            if (std::fabs(value) > best) best = std::fabs(value), kpos = j;
-        }
+        const Vector sr = reduced(v.data(), vp);            // in the order of the rows of C
+        for (std::size_t j = 0; j < sr.size(); ++j) s_[owner_[j]] = sr[j];
+        for (std::size_t j = 0; j < free_.size(); ++j)
+            if (std::fabs(s_[free_[j]]) > best) best = std::fabs(s_[free_[j]]), kpos = j;
         const double tau = dot(v, x_);                      // A' x - b = tau u  at the present x
         const bool s_zero = norm_at(s_, free_) <= dep_tol_ * norm(v);
         const bool sigma_zero = std::fabs(sigma) <= dep_tol_ * sigma_scale;
@@ -237,10 +216,9 @@ public:
             if (std::fabs(tau) > res_tol_ * std::max(norm(v) * norm(x_), 1e-300))
                 return {UpdateStatus::Incompatible, i};
             // Express y_i through the other values, y_i = - sum_j (w_j / w_i) y_j, and forget it.
-            for (std::size_t t = 0; t < T; ++t) {
-                const double g = Binv_(t, i) / w[i];
-                for (std::size_t j = 0; j < T; ++j) Binv_(t, j) -= g * w[j];
-            }
+            Vector g(T);
+            for (std::size_t t = 0; t < T; ++t) g[t] = Binv_(t, i) / w[i];
+            detail::add_outer(-1.0, g.data(), w.data(), Binv_.data.data(), T, T, n_);
             // Exchange t with the pivot unknown x_q:  the coefficients of t are -d.
             Vector f(T);
             for (std::size_t t = 0; t < T; ++t) f[t] = d[t] / d[q];
@@ -262,42 +240,36 @@ public:
             c = sigma / s_[k];
             double largest = std::fabs(c);
             for (std::size_t t = 0; t < T; ++t) {
-                e[t] = C_(k, t) * c - d[t];
+                e[t] = row_of(k)[t] * c - d[t];
                 if (std::fabs(e[t]) > largest) largest = std::fabs(e[t]), q = t;
             }
         }
         if (q == T) {                                       // (i) Sherman-Morrison, same pivot columns
             for (double& t : d) t /= sigma;
-            for (std::size_t t = 0; t < T; ++t)
-                for (std::size_t j = 0; j < T; ++j) Binv_(t, j) -= d[t] * w[j];
-            for (std::size_t r : free_) {
-                double* Cr = C_.row(r);
-                for (std::size_t t = 0; t < T; ++t) Cr[t] -= d[t] * s_[r];
-            }
+            detail::add_outer(-1.0, d.data(), w.data(), Binv_.data.data(), T, T, n_);
+            detail::add_outer(-1.0, sr.data(), d.data(), C_.data.data(), sr.size(), T, n_);
         } else {                                            // (ii) x_k takes the place of x_q
             const std::size_t k = free_[kpos], leaving = piv_[q];
             const double sk = s_[k];
-            for (std::size_t t = 0; t < T; ++t) pk_[t] = C_(k, t) / sk;
+            for (std::size_t t = 0; t < T; ++t) pk_[t] = row_of(k)[t] / sk;
             // Row q after the first exchange; it is what t is expressed with.
             Vector rowq(T);
             for (std::size_t j = 0; j < T; ++j) rowq[j] = Binv_(q, j) - pk_[q] * w[j];
             Vector f(T);                                    // multipliers of row q, all |f_t| <= 1
             for (std::size_t t = 0; t < T; ++t) f[t] = e[t] / e[q];
             f[q] = c / e[q];                                // slot q belongs to x_k from now on
-            for (std::size_t t = 0; t < T; ++t) {
-                double* Bt = Binv_.row(t);
-                if (t == q) for (std::size_t j = 0; j < T; ++j) Bt[j] = -w[j] / sk - f[q] * rowq[j];
-                else for (std::size_t j = 0; j < T; ++j) Bt[j] -= pk_[t] * w[j] + f[t] * rowq[j];
-            }
-            for (std::size_t r : free_) {                   // the same two exchanges on the block C
-                if (r == k) continue;
-                double* Cr = C_.row(r);
-                const double g = Cr[q] - pk_[q] * s_[r];
-                for (std::size_t t = 0; t < T; ++t) Cr[t] -= pk_[t] * s_[r] + f[t] * g;
-                Cr[q] = -s_[r] / sk - f[q] * g;
-            }
-            double* Cq = C_.row(leaving);                   // the column of the unknown set free
-            for (std::size_t t = 0; t < T; ++t) Cq[t] = f[t];
+            detail::add_outer(-1.0, pk_.data(), w.data(), Binv_.data.data(), T, T, n_);
+            detail::add_outer(-1.0, f.data(), rowq.data(), Binv_.data.data(), T, T, n_);
+            for (std::size_t j = 0; j < T; ++j) Binv_(q, j) = -w[j] / sk - f[q] * rowq[j];
+            Vector g(sr.size());                            // the same two exchanges on the block C
+            for (std::size_t j = 0; j < g.size(); ++j) g[j] = C_(j, q) - pk_[q] * sr[j];
+            detail::add_outer(-1.0, sr.data(), pk_.data(), C_.data.data(), sr.size(), T, n_);
+            detail::add_outer(-1.0, g.data(), f.data(), C_.data.data(), sr.size(), T, n_);
+            for (std::size_t j = 0; j < g.size(); ++j) C_(j, q) = -sr[j] / sk - f[q] * g[j];
+            // The unknown set free takes the row of x_k, which is no longer needed.
+            place_[leaving] = place_[k];
+            owner_[place_[leaving]] = leaving;
+            std::copy(f.begin(), f.end(), row_of(leaving));
             piv_[q] = k;
             free_[kpos] = leaving;
         }
@@ -318,14 +290,18 @@ public:
         if (!removable_) throw std::logic_error("absla::IncrementalLx: construct with removable = true");
         if (b.size() != piv_.size()) throw std::invalid_argument("absla::IncrementalLx: one entry per accepted equation");
         x_.assign(n_, 0.0);
-        for (std::size_t t = 0; t < piv_.size(); ++t) x_[piv_[t]] = detail::dot_unrolled(Binv_.row(t), b.data(), b.size());
+        Vector xp(b.size(), 0.0);
+        detail::add_product(1.0, Binv_.data.data(), b.size(), b.size(), n_, b.data(), xp.data());
+        for (std::size_t t = 0; t < xp.size(); ++t) x_[piv_[t]] = xp[t];
     }
     // x <- x - B^{-1} r  on the pivot unknowns only: the value of equation i decreases by r_i.  With
     // r = A x - b computed from the data it is a step of iterative refinement.  Needs removable = true.
     void correct(const Vector& r) {
         if (!removable_) throw std::logic_error("absla::IncrementalLx: construct with removable = true");
         if (r.size() != piv_.size()) throw std::invalid_argument("absla::IncrementalLx: one entry per accepted equation");
-        for (std::size_t t = 0; t < piv_.size(); ++t) x_[piv_[t]] -= detail::dot_unrolled(Binv_.row(t), r.data(), r.size());
+        Vector change(r.size(), 0.0);
+        detail::add_product(1.0, Binv_.data.data(), r.size(), r.size(), n_, r.data(), change.data());
+        for (std::size_t t = 0; t < change.size(); ++t) x_[piv_[t]] -= change[t];
     }
 
     const Vector& x() const { return x_; }                 // satisfies every accepted equation
@@ -336,7 +312,7 @@ public:
         for (std::size_t q = 0; q < free_.size(); ++q) {
             const std::size_t r = free_[q];
             Z(r, q) = 1.0;
-            for (std::size_t t = 0; t < piv_.size(); ++t) Z(piv_[t], q) = C_(r, t);
+            for (std::size_t t = 0; t < piv_.size(); ++t) Z(piv_[t], q) = row_of(r)[t];
         }
         return Z;
     }
@@ -344,21 +320,15 @@ public:
     // Equal to the nonzero part of H g, without forming H or Z.
     Vector reduce(const Vector& g) const {
         Vector q(free_.size());
-        for (std::size_t j = 0; j < free_.size(); ++j) {
-            q[j] = g[free_[j]];
-            const double* Cr = C_.row(free_[j]);
-            for (std::size_t t = 0; t < piv_.size(); ++t) q[j] += Cr[t] * g[piv_[t]];
-        }
+        const Vector r = reduced(g.data(), at_pivots(g.data()));
+        for (std::size_t j = 0; j < free_.size(); ++j) q[j] = r[place_[free_[j]]];
         return q;
     }
     // Z q = H^T q: a direction along which the accepted equations keep their values.
     Vector expand(const Vector& q) const {
         Vector d(n_, 0.0);
-        for (std::size_t j = 0; j < free_.size(); ++j) {
-            d[free_[j]] = q[j];
-            const double* Cr = C_.row(free_[j]);
-            for (std::size_t t = 0; t < piv_.size(); ++t) d[piv_[t]] += Cr[t] * q[j];
-        }
+        for (std::size_t j = 0; j < free_.size(); ++j) d[free_[j]] = q[j];
+        set_pivots(d);
         return d;
     }
     // lambda = B^{-T} g_B: the coefficients of g = A^T lambda, exact on the pivot columns (these are
@@ -366,8 +336,7 @@ public:
     Vector multipliers(const Vector& g) const {
         if (!removable_) throw std::logic_error("absla::IncrementalLx: construct with removable = true");
         Vector lambda(piv_.size(), 0.0);
-        for (std::size_t t = 0; t < piv_.size(); ++t)
-            for (std::size_t j = 0; j < piv_.size(); ++j) lambda[j] += Binv_(t, j) * g[piv_[t]];
+        detail::add_product_T(1.0, Binv_.data.data(), piv_.size(), piv_.size(), n_, at_pivots(g.data()).data(), lambda.data());
         return lambda;
     }
 
@@ -382,22 +351,44 @@ public:
     }
 
 private:
+    // C is stored without holes: its first free_.size() rows are those of the free unknowns, in any order.
+    double* row_of(std::size_t unknown) { return C_.row(place_[unknown]); }
+    const double* row_of(std::size_t unknown) const { return C_.row(place_[unknown]); }
+    // The entries of a at the pivot unknowns.
+    Vector at_pivots(const double* a) const {
+        Vector v(piv_.size());
+        for (std::size_t t = 0; t < v.size(); ++t) v[t] = a[piv_[t]];
+        return v;
+    }
+    // H a on the free unknowns, in the order of the rows of C;  ap = at_pivots(a).
+    Vector reduced(const double* a, const Vector& ap) const {
+        Vector s(free_.size());
+        for (std::size_t j = 0; j < s.size(); ++j) s[j] = a[owner_[j]];
+        detail::add_product(1.0, C_.data.data(), s.size(), ap.size(), n_, ap.data(), s.data());
+        return s;
+    }
+    // Add to the pivot entries of z what follows from its free entries:  z_B <- z_B + C^T z_free.
+    void set_pivots(Vector& z) const {
+        Vector zf(free_.size()), zp = at_pivots(z.data());
+        for (std::size_t j = 0; j < zf.size(); ++j) zf[j] = z[owner_[j]];
+        detail::add_product_T(1.0, C_.data.data(), zf.size(), zp.size(), n_, zf.data(), zp.data());
+        for (std::size_t t = 0; t < zp.size(); ++t) z[piv_[t]] = zp[t];
+    }
     // The pivot unknown of row q becomes free.  Row q, divided by its pivot, is subtracted from every
     // other row t with multiplier f_t (f_q = 1), in B^{-1} and in C; f is also the column of the new free
     // unknown.  The last pivot takes place q.  Common end of a removal and of a loss of rank.
     void release_pivot(std::size_t q, const Vector& f) {
         const std::size_t T = piv_.size(), last = T - 1, column = piv_[q];
-        for (std::size_t t = 0; t < T; ++t) {
-            if (t == q) continue;
-            for (std::size_t j = 0; j < T; ++j) Binv_(t, j) -= f[t] * Binv_(q, j);
-        }
-        for (std::size_t r : free_) {
-            double* Cr = C_.row(r);
-            const double g = Cr[q];
-            for (std::size_t t = 0; t < T; ++t) Cr[t] -= f[t] * g;   // entry q is discarded below
-            Cr[q] = Cr[last];                               // close the gap: the last pivot takes place q
-        }
-        double* Cq = C_.row(column);                        // the new free unknown: x_t = ... + f_t x_q
+        const Vector rowq(Binv_.row(q), Binv_.row(q) + T);
+        detail::add_outer(-1.0, f.data(), rowq.data(), Binv_.data.data(), T, T, n_);   // row q is overwritten below
+        const std::size_t count = free_.size();
+        Vector g(count);
+        for (std::size_t j = 0; j < count; ++j) g[j] = C_(j, q);
+        detail::add_outer(-1.0, g.data(), f.data(), C_.data.data(), count, T, n_);     // entry q is discarded
+        for (std::size_t j = 0; j < count; ++j) C_(j, q) = C_(j, last);   // close the gap: the last pivot takes place q
+        place_[column] = count;                             // the new free unknown: x_t = ... + f_t x_q
+        owner_[count] = column;
+        double* Cq = C_.row(count);
         for (std::size_t t = 0; t < T; ++t) Cq[t] = f[t];
         Cq[q] = Cq[last];
         for (std::size_t j = 0; j < T; ++j) Binv_(q, j) = Binv_(last, j);
@@ -425,13 +416,10 @@ private:
         Vector y(T), z(n_), zp(T);                          // zp: the pivot unknowns, z[piv_[t]]
         auto test_value = [](std::size_t j) { return j % 3 == 1 ? -1.0 : 1.0; };
         for (std::size_t j = 0; j < T; ++j) y[j] = test_value(j);
-        for (std::size_t t = 0; t < T; ++t) zp[t] = detail::dot_unrolled(Binv_.row(t), y.data(), T);
-        for (std::size_t j = 0; j < free_.size(); ++j) {
-            const double value = z[free_[j]] = test_value(j);
-            const double* Cr = C_.row(free_[j]);
-            for (std::size_t t = 0; t < T; ++t) zp[t] += Cr[t] * value;
-        }
+        detail::add_product(1.0, Binv_.data.data(), T, T, n_, y.data(), zp.data());
         for (std::size_t t = 0; t < T; ++t) z[piv_[t]] = zp[t];
+        for (std::size_t j = 0; j < free_.size(); ++j) z[free_[j]] = test_value(j);
+        set_pivots(z);
         double worst = 0;
         for (std::size_t i = 0; i < T; ++i) {
             double size = 0;
@@ -458,6 +446,7 @@ private:
     Matrix Binv_;                      // if removable_: row t = pivot unknown piv_[t], column = equation
     Vector x_, s_, pk_;
     std::vector<std::size_t> free_, piv_;
+    std::vector<std::size_t> place_, owner_;   // free unknown r has row place_[r] of C;  owner_ is the inverse
 };
 using IncrementalLX [[deprecated("renamed IncrementalLx")]] = IncrementalLx;   // name until 2.0.0
 

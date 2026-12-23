@@ -5,7 +5,9 @@
  * called from any language.  Full description with examples: docs/C_API.md.
  *
  * CONVENTIONS, the same for every function
- *   Names       absp_d<operation>.  The "d" means double precision, as in LAPACK.
+ *   Names       absp_d<operation>.  The "d" means double precision, as in LAPACK.  Since 2.2.0 linear systems, least
+ *               squares and null spaces exist also with "s" (single precision), "c" (single complex), "z" (double
+ *               complex): see "other types of number".
  *   Matrices    COLUMN-MAJOR as in LAPACK, Fortran, R and Julia: element (i,j), counted from 0, is
  *               A[i + j*lda], with lda >= max(1, number of rows).
  *   Integers    absp_int is always 64 bits, on every platform and with every BLAS.
@@ -83,6 +85,7 @@ enum {
     ABSP_TOO_LARGE = 6,              /* a result does not fit in 64 bits (absp_integers_get) */
     /* since 2.2.0 */
     ABSP_STOPPED = 7,                /* a function supplied by the caller asked to stop */
+    ABSP_UNBOUNDED = 8,              /* the objective decreases without limit (absp_dlp) */
     ABSP_NO_MEMORY = -1000,
     ABSP_INTERNAL = -1001    /* unexpected failure, please report it */
 };
@@ -150,6 +153,65 @@ ABSP_API int absp_dnullspace(absp_int m, absp_int n, const double *A, absp_int l
                              double dep_tol,
                              double *Z, absp_int ldz, absp_int *rank);
 
+/* ---- other types of number (since 2.2.0) ------------------------------------------------------ */
+
+/* The four functions absp_dsolve, absp_dminnorm, absp_dlstsq and absp_dnullspace in single precision (s), single
+ * complex (c) and double complex (z).  Arguments, results and status codes are the same, with these differences.
+ *   Complex numbers  are pairs (real part, imaginary part) of consecutive numbers: the layout of Fortran, of C99
+ *                "double complex", of std::complex, NumPy and R, whose arrays can be passed after a cast of the pointer.  All
+ *                dimensions, lda included, count complex numbers: element (i,j) starts at A[2*(i + j*lda)].
+ *                Norms are sqrt(sum |x_j|^2); absp_znullspace gives A Z = 0, with nothing conjugated.
+ *   Tolerances   are double for every type.  A negative one means, in single precision:
+ *                  dep_tol  2e-6 min(m,n), at least 2e-5, in solve and nullspace; 3e-5 in minnorm and lstsq;
+ *                  res_tol  1e-3.
+ *                So a matrix with a condition number above about 1e4 may be declared rank deficient: use double precision
+ *                for it.  In double complex they are those of double precision. */
+ABSP_API int absp_ssolve(absp_int m, absp_int n, absp_int nrhs,
+                         const float *A, absp_int lda, const float *B, absp_int ldb,
+                         double dep_tol, double res_tol,
+                         float *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_sminnorm(absp_int m, absp_int n, absp_int nrhs,
+                           const float *A, absp_int lda, const float *B, absp_int ldb,
+                           double dep_tol, double res_tol,
+                           float *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_slstsq(absp_int m, absp_int n, absp_int nrhs,
+                         const float *A, absp_int lda, const float *B, absp_int ldb,
+                         double dep_tol,
+                         float *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_snullspace(absp_int m, absp_int n, const float *A, absp_int lda,
+                             double dep_tol,
+                             float *Z, absp_int ldz, absp_int *rank);
+ABSP_API int absp_csolve(absp_int m, absp_int n, absp_int nrhs,
+                         const float *A, absp_int lda, const float *B, absp_int ldb,
+                         double dep_tol, double res_tol,
+                         float *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_cminnorm(absp_int m, absp_int n, absp_int nrhs,
+                           const float *A, absp_int lda, const float *B, absp_int ldb,
+                           double dep_tol, double res_tol,
+                           float *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_clstsq(absp_int m, absp_int n, absp_int nrhs,
+                         const float *A, absp_int lda, const float *B, absp_int ldb,
+                         double dep_tol,
+                         float *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_cnullspace(absp_int m, absp_int n, const float *A, absp_int lda,
+                             double dep_tol,
+                             float *Z, absp_int ldz, absp_int *rank);
+ABSP_API int absp_zsolve(absp_int m, absp_int n, absp_int nrhs,
+                         const double *A, absp_int lda, const double *B, absp_int ldb,
+                         double dep_tol, double res_tol,
+                         double *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_zminnorm(absp_int m, absp_int n, absp_int nrhs,
+                           const double *A, absp_int lda, const double *B, absp_int ldb,
+                           double dep_tol, double res_tol,
+                           double *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_zlstsq(absp_int m, absp_int n, absp_int nrhs,
+                         const double *A, absp_int lda, const double *B, absp_int ldb,
+                         double dep_tol,
+                         double *X, absp_int ldx, absp_int *rank);
+ABSP_API int absp_znullspace(absp_int m, absp_int n, const double *A, absp_int lda,
+                             double dep_tol,
+                             double *Z, absp_int ldz, absp_int *rank);
+
 /* ---- optimisation --------------------------------------------------------------------------- */
 
 /* Quadratic programming with equality constraints:
@@ -173,8 +235,14 @@ ABSP_API int absp_dkkt(absp_int n, absp_int k,
  *   u may be NULL (no upper bounds) and may contain +infinity; its values must be positive.
  *   tol <= 0 means 1e-8 (relative infeasibility and gap); max_iter <= 0 means 100.
  *   y (m multipliers), objective and iterations may be NULL.
- * ABSP_NOT_CONVERGED: x and y are the best point found.  Infeasible and unbounded problems end here
- *   too: they are not told apart. */
+ * ABSP_NOT_CONVERGED: x and y are the best point found.  Before 2.2.0 infeasible and unbounded problems
+ *   ended here too.
+ * ABSP_INCOMPATIBLE: no x satisfies the constraints.  y proves it: let g = A'y and s = sum of
+ *   u_j max(g_j, 0) over the finite u_j; then g_j <= 0 where there is no upper bound and b'y - s = 1,
+ *   while a solution x would give b'y = g'x <= s.  x is NaN, objective +infinity.
+ * ABSP_UNBOUNDED: the constraints have solutions, but the objective has no minimum.  x is NOT a solution: it
+ *   is the direction that proves it, with A x = 0, x >= 0, c'x = -1 and x_j = 0 where u_j is finite.
+ *   y is NaN, objective -infinity. */
 ABSP_API int absp_dlp(absp_int m, absp_int n,
                       const double *A, absp_int lda, const double *b,
                       const double *c, const double *u,
@@ -187,8 +255,8 @@ ABSP_API int absp_dlp(absp_int m, absp_int n,
  *   Note the minus sign, as in absp_dkkt.
  *   G is n x n symmetric POSITIVE DEFINITE (only its lower triangle is read); A is m x n, C is k x n;
  *   m and k may be 0.  Redundant rows are accepted, and no feasible starting point is needed.
- *   tol <= 0 means 1e-10: violation accepted, for rows scaled to norm 1, relative to 1 + |right-hand
- *   side| + max|x_j|.  dep_tol is the usual test, with default 1e-10 in this function.
+ *   tol <= 0 means 1e-10: violation accepted, for rows scaled to norm 1, relative to |right-hand side| +
+ *   max|x_j|.  So the answer does not depend on the units of the data.  dep_tol is the usual test, with default 1e-10 in this function.
  *   max_iter <= 0 means 50 + 20 (m + k + n).
  *   y (m elements) and z (k elements) receive the multipliers: G x + A'y + C'z = g, z >= 0, and
  *   z_i = 0 where C x < d.  y, z and iterations may be NULL.
@@ -378,8 +446,9 @@ ABSP_API int absp_dkrylov(int method, absp_int m, absp_int n, absp_dproduct prod
 /* Quadratic programming with FEW equality constraints and many unknowns:
  *        minimise 1/2 p'G p - g'p   subject to   C p = c        (note the minus sign, as in absp_dkkt)
  *   G is n x n sparse symmetric (both triangles are given), positive definite on the null space of C; C is
- *   k x n sparse.  Conjugate gradients projected on the constraints by Huang's method: besides G and C the
- *   memory is about 2 k n numbers.
+ *   k x n sparse.  Conjugate gradients projected on the constraints by Huang's method, preconditioned by an incomplete
+ *   Cholesky factorization of G when there is one (never if an element of the diagonal is not positive).  Besides G and C
+ *   the memory is about k n numbers, plus nnz(G) + 10 n for the factor.
  *   tol <= 0 means 1e-10: the projection of G p - g, relative to those of g and of G p at the starting point.
  *   max_iter <= 0 means n.
  *   lambda (k elements), rank and iterations may be NULL:  G p + C' lambda = g.
@@ -417,10 +486,11 @@ typedef int (*absp_dequations)(absp_int i, const double *x, double *out, void *d
  *   whole      0: f and jacobian are called with i >= 0, one equation at a time.
  *              1: they are called with i = -1.  Simpler, but the whole F is computed even when one equation is
  *                 needed.  The latest values are remembered, so that no point is computed twice in a row.
+ *                 ABSP_NL_QUASI_NEWTON then takes all the equations at the same point (Broyden's method).
  *   jacobian   may be NULL: derivatives by differences.  ABSP_NL_IMPLICIT_LU and ABSP_NL_HUANG need half of
  *              the differences of Newton's method when f is called one equation at a time.
  *   safeguards 1 (recommended): the equations are ordered by nonlinearity and the steps are shortened so
- *              that ||F|| decreases; for ABSP_NL_QUASI_NEWTON, the Jacobian is computed again when ||F|| grows.
+ *              that ||F|| decreases; ABSP_NL_QUASI_NEWTON computes the Jacobian again when that is not enough.
  *              0: the method as published, fast near a solution and unpredictable far from it.
  *   tol        solved when max |f_i(x)| <= tol.  tol <= 0 means 1e-10.  It is an ABSOLUTE value: write the
  *              equations in units that make it sensible.
@@ -462,6 +532,38 @@ ABSP_API int absp_dnonlinear_lstsq(int method, absp_int m, absp_int n,
                                    absp_dresiduals f, int derivatives, void *data,
                                    const double *x0, double tol, absp_int max_iter,
                                    double *x, double *sum_squares, absp_int *iterations, absp_int *evaluations);
+
+/* f(x), and its gradient (n numbers) unless gradient is NULL.  Where f is not defined it can be answered with NaN: the step
+ * is then shortened. */
+typedef int (*absp_dobjective)(const double *x, double *f, double *gradient, void *data);
+
+/* Minimise a smooth function of n unknowns under linear constraints, starting from x0:
+ *        minimise f(x)   subject to   A x = b ,  C x <= d
+ * by an active-set method whose directions are given by Xia's form of the Abaffian, with quasi-Newton (BFGS)
+ * updates: about n^2 operations per iteration, besides the calls of f.
+ *   derivatives  1: the callback computes the gradient.  0: it is called with gradient = NULL only, 2 n + 1 times per point;
+ *                the differences leave the constraints by up to 1e-5 of the largest |x_j|.  Otherwise all the points at which f is
+ *                called satisfy the constraints, apart from rounding errors.
+ *   A, b, C, d   as in absp_dqp; m and k may be 0.  Redundant rows are accepted.
+ *   x0           needs not satisfy the constraints: the nearest point that does is used instead.
+ *   tol          (<= 0 means 1e-7) stationary when max |grad f + A'y + C'z| <= tol max |grad f|, or when the decrease of f still
+ *                expected is below tol^2 |f|.  So the answer does not depend on the units of f and x.
+ *   max_iter     <= 0 means 200 + 20 (n + k).
+ *   x            receives the last point, which satisfies the constraints.  x and x0 may be the same array.
+ *   y, z         (m and k elements, may be NULL) receive the multipliers: grad f + A'y + C'z = 0, z >= 0, z_i = 0 where
+ *                C x < d.
+ *   value        f(x);  value, iterations and evaluations (calls of f) may be NULL.
+ * The point found is stationary, usually a LOCAL minimum.
+ * ABSP_INCOMPATIBLE: no point satisfies the constraints (absp_dfeasible gives a proof); x, y, z, value are NaN.
+ * ABSP_UNBOUNDED: f decreases without limit starting from x.
+ * ABSP_NOT_CONVERGED: absp_last_error() says why.  ABSP_STOPPED: the callback asked to stop; nothing is written. */
+ABSP_API int absp_dminimize(absp_int n, absp_int m, absp_int k,
+                            absp_dobjective f, int derivatives, void *data,
+                            const double *A, absp_int lda, const double *b,
+                            const double *C, absp_int ldc, const double *d,
+                            const double *x0, double tol, absp_int max_iter,
+                            double *x, double *y, double *z, double *value,
+                            absp_int *iterations, absp_int *evaluations);
 
 /* ---- integer systems, exact ----------------------------------------------------------------- */
 

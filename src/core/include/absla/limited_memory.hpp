@@ -25,6 +25,7 @@
 //     ONE vector per equation (for Huang the update is a symmetric projection, H = I - Q Q^T).
 #pragma once
 #include "core.hpp"
+#include "level2.hpp"
 
 namespace absla {
 
@@ -177,16 +178,17 @@ class StreamingHuang {
 public:
     enum class Status { Added, Redundant, Incompatible };
     explicit StreamingHuang(std::size_t n, double dep_tol = 1e-10, double res_tol = 1e-8)
-        : n_(n), dep_tol_(resolve_tol(dep_tol, n, n)), res_tol_(res_tol), x_(n, 0.0) {}
+        : n_(n), dep_tol_(resolve_tol(dep_tol, n, n)), res_tol_(res_tol), x_(n, 0.0), Q_(0, n) {}
 
     Status add_equation(const double* a, double beta) {
         Vector s(a, a + n_);
         const double na = norm(s);
-        for (int pass = 0; pass < 2; ++pass)            // s = H a, twice for accuracy
-            for (const Vector& q : Q_) {
-                const double c = dot(q, s);
-                for (std::size_t k = 0; k < n_; ++k) s[k] -= c * q[k];
-            }
+        Vector c(Q_.rows);
+        for (int pass = 0; pass < 2; ++pass) {          // s = H a, twice for accuracy
+            std::fill(c.begin(), c.end(), 0.0);
+            detail::add_product(1.0, Q_.data.data(), Q_.rows, n_, n_, s.data(), c.data());
+            detail::add_product_T(-1.0, Q_.data.data(), Q_.rows, n_, n_, c.data(), s.data());
+        }
         const double ns = norm(s);
         const double viol = dot(a, x_.data(), n_) - beta;
         if (ns <= dep_tol_ * std::max(na, 1e-300)) {
@@ -195,22 +197,23 @@ public:
         for (double& t : s) t /= ns;                    // q = H a / ||H a||
         const double aq = dot(a, s.data(), n_);         // a^T q = ||H a||  (up to rounding)
         for (std::size_t k = 0; k < n_; ++k) x_[k] -= (viol / aq) * s[k];
-        Q_.push_back(std::move(s));
+        Q_.data.insert(Q_.data.end(), s.begin(), s.end());
+        ++Q_.rows;
         return Status::Added;
     }
     Status add_equation(const Vector& a, double beta) { return add_equation(a.data(), beta); }
 
     const Vector& x() const { return x_; }
-    std::size_t rank() const { return Q_.size(); }
-    std::size_t memory_doubles() const { return n_ * Q_.size(); }
-    // Orthonormal basis of the row space seen so far (columns q_j); I - Q Q^T projects onto Null(A).
-    const std::vector<Vector>& row_space_basis() const { return Q_; }
+    std::size_t rank() const { return Q_.rows; }
+    std::size_t memory_doubles() const { return n_ * Q_.rows; }
+    // Orthonormal basis of the row space seen so far (one vector per row); I - Q^T Q projects onto Null(A).
+    const Matrix& row_space_basis() const { return Q_; }
 
 private:
     std::size_t n_;
     double dep_tol_, res_tol_;
     Vector x_;
-    std::vector<Vector> Q_;
+    Matrix Q_;               // grows by one row for each independent equation
 };
 
 }  // namespace absla

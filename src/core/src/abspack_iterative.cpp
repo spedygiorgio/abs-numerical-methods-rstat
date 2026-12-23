@@ -9,11 +9,12 @@
 #include <utility>
 #include <vector>
 
+#include "absla/feasible_direction.hpp"
 #include "absla/kkt_sparse.hpp"
 #include "absla/krylov.hpp"
 #include "absla/nonlinear.hpp"
 #include "absla/nonlinear_least_squares.hpp"
-#include "absla/nonlinear_multistep.hpp"
+#include "absla/nonlinear_quasi_newton.hpp"
 #include "absla/nonlinear_robust.hpp"
 #include "absla/sparse.hpp"
 #include "absla/sparse_lx.hpp"
@@ -385,8 +386,11 @@ int absp_dnonlinear(int method, absp_int n, int whole, absp_dequations f, absp_d
         if (method == ABSP_NL_QUASI_NEWTON) {
             absla::QuasiNewtonOptions quasi;
             quasi.form = absla::QuasiNewtonForm::QRN9;
-            quasi.restart_on_increase = safeguards != 0;
-            r = absla::solve_quasi_newton(sys, start, quasi, opt);
+            // If F is always computed as a whole, one equation at a time would cost n times as much per iteration: then all of them
+            // are taken at one point, which is Broyden's method.
+            quasi.moving = whole == 0;
+            r = safeguards ? absla::solve_quasi_newton_robust(sys, start, quasi, {}, opt)
+                           : absla::solve_quasi_newton(sys, start, quasi, opt);
         } else {
             const absla::NonlinearMethod which = method == ABSP_NL_IMPLICIT_LU ? absla::NonlinearMethod::ImplicitLU
                                                  : method == ABSP_NL_HUANG     ? absla::NonlinearMethod::HuangOrthonormal
@@ -445,6 +449,85 @@ int absp_dnonlinear_lstsq(int method, absp_int m, absp_int n, absp_dresiduals f,
                       r.stop == absla::LsStop::MaxIterations ? "max_iter reached before the tolerance"
                       : r.stop == absla::LsStop::SmallStep   ? "the steps became too small before reaching a stationary point"
                                                              : "values that are not finite, or derivatives all zero"};
+    });
+}
+
+int absp_dminimize(absp_int n, absp_int m, absp_int k, absp_dobjective f, int derivatives, void* data, const double* A,
+                   absp_int lda, const double* b, const double* C, absp_int ldc, const double* d, const double* x0,
+                   double tol, absp_int max_iter, double* x, double* y, double* z, double* value, absp_int* iterations,
+                   absp_int* evaluations) {
+    return guarded([&]() -> int {
+        check_constraints(n, m, k, A, lda, b, C, ldc, d, 7);
+        require(n >= 1, 1, "n must be >= 1");
+        require(f != nullptr, 4, "f is NULL");
+        require(derivatives == 0 || derivatives == 1, 5, "derivatives must be 0 or 1");
+        check_input(x0, n, 1, n, 13, "x0 is NULL or contains NaN or infinity");
+        require(!std::isnan(tol), 14, "tol is NaN");
+        require(x != nullptr, 16, "x is NULL");
+
+        Int calls = 0;
+        const auto at = [&](const Vector& p, double* gradient) {
+            double v = kNaN;
+            ++calls;
+            if (f(p.data(), &v, gradient, data) != 0) stopped();
+            return v;
+        };
+        double reach = 0;          // the largest coordinate met, the scale of the steps for the unknowns close to zero
+        // Central differences: with steps of the order of the cube root of the precision the error is about 1e-10.  If f is
+        // not defined on one side, the difference with the point itself is used.
+        const auto by_differences = [&](const Vector& p, Vector& g) {
+            const double v = at(p, nullptr);
+            if (!std::isfinite(v)) return v;
+            reach = std::max(reach, absla::detail::max_abs(p));
+            Vector q(p);
+            for (std::size_t j = 0; j < q.size(); ++j) {
+                const double h = 6e-6 * (reach > 0 ? std::max(std::fabs(p[j]), 0.1 * reach) : 1.0);
+                q[j] = p[j] + h;
+                const double right = q[j], up = at(q, nullptr);
+                q[j] = p[j] - h;
+                const double left = q[j], down = at(q, nullptr);
+                q[j] = p[j];
+                g[j] = !std::isfinite(up)     ? (v - down) / (p[j] - left)
+                       : !std::isfinite(down) ? (up - v) / (right - p[j])
+                                              : (up - down) / (right - left);
+            }
+            return v;
+        };
+        const absla::Objective objective = [&](const Vector& p, Vector& g) {
+            return derivatives ? at(p, g.data()) : by_differences(p, g);
+        };
+        absla::FeasibleDirectionOptions opt;
+        if (tol > 0) opt.tol = tol;
+        opt.max_iter = max_iter > 0 ? static_cast<std::size_t>(max_iter) : 200 + 20 * static_cast<std::size_t>(n + k);
+        const absla::FeasibleDirectionResult r = absla::minimize_linear_constraints(
+            objective, constraint_rows(n, m, k, A, lda, b, C, ldc, d), Vector(x0, x0 + n), opt);
+
+        using Status = absla::FeasibleDirectionResult::Status;
+        const bool empty = r.status == Status::Infeasible;
+        for (Int j = 0; j < n; ++j) x[j] = empty ? kNaN : r.x[j];
+        if (y)
+            for (Int i = 0; i < m; ++i) y[i] = empty ? kNaN : 0.0 - r.lambda[i];   // 0 - 0 is +0, -0 is not
+        if (z)
+            for (Int i = 0; i < k; ++i) z[i] = empty ? kNaN : std::max(0.0, r.lambda[m + i]);
+        if (value) *value = empty ? kNaN : r.f;
+        if (iterations) *iterations = Int(r.iterations);
+        if (evaluations) *evaluations = calls;
+        switch (r.status) {
+            case Status::Converged:
+                if (all_finite(r.x) && all_finite(r.lambda)) return ABSP_OK;
+                throw Problem{ABSP_NOT_CONVERGED, "overflow"};
+            case Status::Infeasible: return ABSP_INCOMPATIBLE;
+            case Status::Unbounded: return ABSP_UNBOUNDED;
+            case Status::Undefined:
+                throw Problem{ABSP_NOT_CONVERGED, "f or its gradient is not finite at the starting point, or at the point that "
+                                                  "satisfies the constraints nearest to it"};
+            case Status::NoStart:
+                throw Problem{ABSP_NOT_CONVERGED, "no point that satisfies the constraints was found, nor a proof that there is none"};
+            case Status::IterationLimit: throw Problem{ABSP_NOT_CONVERGED, "max_iter reached before the tolerance"};
+            default:
+                throw Problem{ABSP_NOT_CONVERGED, "f does not decrease any more, but x does not satisfy the test: is the gradient "
+                                                  "right, and f smooth?"};
+        }
     });
 }
 

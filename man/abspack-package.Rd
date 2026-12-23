@@ -22,6 +22,7 @@
    \code{\link[=absp_sparse_solve]{absp_sparse_solve()}} \tab \verb{A x = b} for a sparse matrix of any shape and rank \cr
    \code{\link[=absp_krylov]{absp_krylov()}} \tab iterative methods: CG, GMRES, LSQR, Craig and their ABS forms \cr
    \code{\link[=absp_sparse_kkt]{absp_sparse_kkt()}} \tab sparse quadratic programming with few equality constraints \cr
+   \code{\link[=absp_minimize]{absp_minimize()}} \tab minimum of a smooth function under linear constraints \cr
    \code{\link[=absp_nonlinear]{absp_nonlinear()}} \tab systems of nonlinear equations \cr
    \code{\link[=absp_nonlinear_lstsq]{absp_nonlinear_lstsq()}} \tab nonlinear least squares \cr
    \code{\link[=absp_isolve]{absp_isolve()}} \tab all the integer solutions of \verb{A x = b}, exact \cr

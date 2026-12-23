@@ -34,8 +34,15 @@ Huang's factors. An inequality \verb{a'x <= beta} becomes an equation by adding 
 }
 \section{Errors}{
 
-\code{absp_not_converged}: the \code{result} of the error is the best point found. Infeasible and unbounded problems end
-here too: the method does not tell them apart. See \link{absp_errors}.
+\code{absp_incompatible}: no \code{x} satisfies the constraints. The element \code{y} of the \code{result} of the error proves it. Let
+\verb{g = A'y}, and let \code{s} be the sum of \verb{upper_j max(g_j, 0)} over the finite upper bounds: \code{g_j <= 0} where there is no
+upper bound, and \verb{b'y - s = 1}, while a solution would give \verb{b'y = g'x <= s}.
+
+\code{absp_unbounded}: the constraints have solutions, but \verb{c'x} decreases without limit. The \code{x} of the \code{result} is \strong{not} a
+solution: it is the direction that proves it, with \verb{A x = 0}, \code{x >= 0}, \verb{c'x = -1} and \code{x_j = 0} where \code{upper_j} is
+finite.
+
+\code{absp_not_converged}: the \code{result} is the best point found. See \link{absp_errors}.
 }
 
 \examples{
@@ -44,4 +51,7 @@ A <- cbind(rbind(c(1, 0), c(0, 2), c(3, 2)), diag(3))
 r <- absp_lp(A, b = c(4, 12, 18), c = c(-3, -5, 0, 0, 0))
 r$x[1:2]
 -r$objective
+
+# Maximise x with x = y: no limit, in the direction (1, 1)
+tryCatch(absp_lp(rbind(c(1, -1)), 0, c(-1, 0)), absp_unbounded = function(e) e$result$x)
 }

@@ -37,9 +37,20 @@
 //                            q = -H v + Q t ,    L t = rp ,    H = I - Q Q^T  (the final Abaffian)
 //                    and dy follows from  L^T dy = t + Q^T v .  The products that square the condition
 //                    number never appear, and A dx = rp holds whatever the accuracy of dy.
+//
+// NO SOLUTION
+//   On an infeasible or unbounded problem the iterates diverge and the iteration stalls, as it does on a problem
+//   that is only difficult.  To tell the three cases apart, after a stall the problem is examined with the solver of
+//   linear_inequalities.hpp, which gives either a point or a PROOF that there is none (Farkas):
+//     1. is there an x with  A x = b, 0 <= x <= u ?          If not: Infeasible, with the proof.
+//     2. is there a d with   A d = 0, d >= 0, c^T d = -1,  d_j = 0 where u_j is finite ?
+//        If so: Unbounded, because from any feasible x the objective decreases for ever along d.
+//   Otherwise an optimum exists and the answer is still Stalled.  Both answers are checked on the data.
 #pragma once
+#include <functional>
 #include <limits>
 
+#include "linear_inequalities.hpp"
 #include "normal_equations.hpp"
 
 namespace absla {
@@ -59,19 +70,28 @@ struct LpOptions {
     int max_iter = 100;
     double dep_tol = auto_tol;     // ABS: when a row of A D counts as redundant (see normal_equations.hpp)
     bool scale = true;             // equilibrate the rows and columns of A first
+    bool diagnose = true;          // after a stall, look for a proof that no solution exists
+    // ABS solvers: who computes the factors of A D, nearly all the work.  Empty = huang_factor of
+    // normal_equations.hpp; the compiled library passes its blocked version.
+    std::function<HuangFactors(const Matrix& AD, double dep_tol)> factorize;
 };
 
 enum class LpStatus {
     Optimal,          // all three relative errors below tol
     LinearSolver,     // Cholesky met a pivot <= 0
-    Stalled           // no more progress, or iteration limit.  Infeasible and unbounded problems end here
-                      // too: they are not diagnosed.
+    Stalled,          // no more progress, or iteration limit
+    Infeasible,       // no x satisfies the constraints; y proves it
+    Unbounded         // the objective has no minimum; ray proves it
 };
 
 struct LpResult {
     LpStatus status = LpStatus::Stalled;
     Vector x, y;                      // primal solution and multipliers of A x = b (the best iterate found)
-    double objective = 0;             // c^T x + offset
+    // Infeasible: y is instead the proof.  With  g = A^T y  and  s = sum of u_j max(g_j, 0)  over the finite u_j,
+    // g_j <= 0 where u_j is infinite and  b^T y - s = 1,  while any feasible x would give  b^T y = g^T x <= s.
+    // Unbounded: x satisfies the constraints and  A ray = 0, ray >= 0, c^T ray = -1, ray_j = 0 where u_j is finite.
+    Vector ray;
+    double objective = 0;             // c^T x + offset; +infinity if Infeasible, -infinity if Unbounded
     int iterations = 0;               // iterations performed
     double primal_error = 0;          // ||A x - b||, ||x + t - u||, relative
     double dual_error = 0;            // ||A^T y + z - w - c||, relative
@@ -85,7 +105,8 @@ namespace detail {
 // One factorisation of A D and the two operations that the interior point method needs from it.
 class LpSystem {
 public:
-    LpSystem(const Matrix& A, LpLinearSolver kind, double dep_tol) : A_(A), kind_(kind), dep_tol_(dep_tol) {}
+    LpSystem(const Matrix& A, const LpOptions& opt)
+        : A_(A), kind_(opt.solver), dep_tol_(opt.dep_tol), factorize_(opt.factorize) {}
 
     // Factorise for the diagonal d (the entries of D, all positive).  False if Cholesky breaks down.
     bool factor(const Vector& d) {
@@ -94,7 +115,7 @@ public:
         for (std::size_t i = 0; i < AD.rows; ++i)
             for (std::size_t j = 0; j < AD.cols; ++j) AD(i, j) *= d[j];
         if (kind_ == LpLinearSolver::AbsNormal || kind_ == LpLinearSolver::AbsHuang) {
-            F_ = huang_factor(AD, dep_tol_);
+            F_ = factorize_ ? factorize_(AD, dep_tol_) : huang_factor(AD, dep_tol_);
             return true;
         }
         // Cholesky:  A D^2 A^T = C C^T, computed row by row in the lower triangle.
@@ -190,6 +211,7 @@ private:
     const Matrix& A_;
     LpLinearSolver kind_;
     double dep_tol_;
+    std::function<HuangFactors(const Matrix&, double)> factorize_;
     Vector d_;
     HuangFactors F_;     // ABS solvers:       A D = L Q^T
     Matrix C_;           // Cholesky solvers:  A D^2 A^T = C C^T
@@ -225,6 +247,78 @@ inline void equilibrate(Matrix& A, Vector& R, Vector& S) {
         }
 }
 
+inline double max_entry(const Vector& v) {
+    double m = 0;
+    for (double t : v) m = std::max(m, std::fabs(t));
+    return m;
+}
+
+// After a stall: is there no solution at all?  See "NO SOLUTION" at the top.  Sets status, x, y and ray only when
+// the proof is complete.  The bounds u may be infinite; the data are the scaled ones.
+inline void diagnose_lp(const Matrix& A, const Vector& b, const Vector& c, const Vector& u, LpResult& out) {
+    using Status = InequalityResult::Status;
+    const std::size_t m = A.rows, n = A.cols;
+    std::vector<std::size_t> bounded, open;
+    for (std::size_t j = 0; j < n; ++j) (std::isfinite(u[j]) ? bounded : open).push_back(j);
+
+    // 1.  -x <= 0 and x_j <= u_j
+    Matrix C(n + bounded.size(), n);
+    Vector d(C.rows, 0.0);
+    for (std::size_t j = 0; j < n; ++j) C(j, j) = -1;
+    for (std::size_t k = 0; k < bounded.size(); ++k) C(n + k, bounded[k]) = 1, d[n + k] = u[bounded[k]];
+    const InequalityResult point = solve_linear_inequalities(A, b, C, d);
+    if (point.status == Status::Infeasible) {
+        // Its y satisfies  A^T y + C^T lambda = 0 , b^T y + d^T lambda = -1 : ours is -y.  Check it again without lambda.
+        Vector y = point.y;
+        for (double& v : y) v = -v;
+        double value = 0, terms = 0;
+        const double largest = max_entry(y);                     // a column may contain rounding errors of y only
+        for (std::size_t i = 0; i < m; ++i) value += b[i] * y[i], terms += std::fabs(b[i] * y[i]);
+        for (std::size_t j = 0; j < n; ++j) {
+            double g = 0, size = 0;
+            for (std::size_t i = 0; i < m; ++i) g += A(i, j) * y[i], size = std::max(size, std::fabs(A(i, j)) * largest);
+            if (std::isfinite(u[j])) value -= u[j] * std::max(g, 0.0), terms += u[j] * std::max(g, 0.0);
+            else if (g > 1e-9 * size) return;
+        }
+        if (!(value > 1e-9 * terms)) return;
+        for (double& v : y) v /= value;
+        out.status = LpStatus::Infeasible;
+        out.x.clear();
+        out.y = y;
+        return;
+    }
+    if (point.status != Status::Feasible || open.empty()) return;
+
+    // 2.  only the variables without upper bound can grow for ever
+    Matrix R(m + 1, open.size());
+    Vector rhs(m + 1, 0.0);
+    rhs[m] = -1;
+    for (std::size_t k = 0; k < open.size(); ++k) {
+        for (std::size_t i = 0; i < m; ++i) R(i, k) = A(i, open[k]);
+        R(m, k) = c[open[k]];
+    }
+    const InequalityResult ray = find_nonnegative_solution(R, rhs);
+    if (ray.status != Status::Feasible) return;
+    Vector direction(n, 0.0);
+    double slope = 0;
+    for (std::size_t k = 0; k < open.size(); ++k) {
+        direction[open[k]] = std::max(ray.x[k], 0.0);
+        slope += c[open[k]] * direction[open[k]];
+    }
+    if (!(slope < 0)) return;
+    const double longest = max_entry(direction);
+    for (std::size_t i = 0; i < m; ++i) {
+        double sum = 0, size = 0;
+        for (std::size_t j : open) sum += A(i, j) * direction[j], size = std::max(size, std::fabs(A(i, j)) * longest);
+        if (std::fabs(sum) > 1e-9 * size) return;
+    }
+    out.status = LpStatus::Unbounded;
+    out.x = point.x;
+    for (std::size_t j = 0; j < n; ++j) out.x[j] = std::min(std::max(out.x[j], 0.0), u[j]);
+    out.y.clear();
+    out.ray = direction;
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------------------------
@@ -244,12 +338,19 @@ inline LpResult solve_lp(const StandardLp& lp, const LpOptions& opt = {}) {
     for (std::size_t j = 0; j < n; ++j) c[j] *= S[j], u[j] /= S[j];
     // b and c are also divided by their norms, so that x, y and z have moderate size.  Small data must be
     // enlarged too: the starting point and the tolerances below take 1 as the size of the problem.  With
-    // b close to zero the size is that of the upper bounds, unless they are larger than 1.
+    // b close to zero the size is that of the upper bounds, unless they are larger than 1.  With b = 0 only the
+    // bounds give a size: the median, because some may be huge numbers that stand for infinity.
     double largest_u = 0;
+    Vector finite_u;
     for (double v : u)
-        if (std::isfinite(v)) largest_u = std::max(largest_u, v);
+        if (std::isfinite(v)) largest_u = std::max(largest_u, v), finite_u.push_back(v);
+    std::sort(finite_u.begin(), finite_u.end());
     auto size_or_one = [](double v) { return v > 0 && std::isfinite(v) ? v : 1.0; };
-    const double beta = size_or_one(std::max(norm(b), std::min(1.0, largest_u))), gamma = size_or_one(norm(c));
+    const double bnorm = norm(b);
+    const double beta = size_or_one(bnorm > 0         ? std::max(bnorm, std::min(1.0, largest_u))
+                                    : finite_u.empty() ? 1.0
+                                                       : finite_u[finite_u.size() / 2]);
+    const double gamma = size_or_one(norm(c));
     for (double& v : b) v /= beta;
     for (double& v : u) v /= beta;
     for (double& v : c) v /= gamma;
@@ -268,7 +369,7 @@ inline LpResult solve_lp(const StandardLp& lp, const LpOptions& opt = {}) {
 
     LpResult best;
     double best_error = std::numeric_limits<double>::infinity();
-    detail::LpSystem system(A, opt.solver, opt.dep_tol);
+    detail::LpSystem system(A, opt);
     Vector x(n), t(n, 1.0), y(m), z(n), w(n, 0.0);
     Vector dx, dy, dz(n), dt(n, 0.0), dw(n, 0.0), h(n), d(n, 1.0);
 
@@ -324,8 +425,9 @@ inline LpResult solve_lp(const StandardLp& lp, const LpOptions& opt = {}) {
         now.primal_error = std::hypot(norm(rp), norm(ru)) / bn;
         now.dual_error = norm(rd) / cn;
         // The gap is relative to the objective (offset excluded).  An objective smaller than one unit counts
-        // as 1, in the original units or, if these are larger, in the scaled ones.
-        const double unit = std::max(1.0, beta * gamma);
+        // as 1, in the original units or, if these are larger, in the scaled ones.  With huge data one original unit
+        // is below the rounding errors, and an optimum equal to zero could never be recognised: hence the 1e-4.
+        const double unit = std::min(std::max(1.0, beta * gamma), 1e4);
         now.gap = std::fabs(primal - dual) / (1 / unit + std::fabs(primal));
         const double err = now.error();
         if (!std::isfinite(err)) break;                           // keep the best iterate so far
@@ -407,8 +509,22 @@ inline LpResult solve_lp(const StandardLp& lp, const LpOptions& opt = {}) {
         for (std::size_t i = 0; i < m; ++i) y[i] += ad * dy[i];
     }
 
+    if (opt.diagnose && best.status == LpStatus::Stalled) detail::diagnose_lp(A, b, c, u, best);
+
     // ---- back to the original units -----------------------------------------------------------------
     for (std::size_t j = 0; j < best.x.size(); ++j) best.x[j] *= beta * S[j];
+    if (best.status == LpStatus::Infeasible) {                   // b^T y - s = 1 also in the original units
+        for (std::size_t i = 0; i < m; ++i) best.y[i] *= R[i] / beta;
+        best.objective = std::numeric_limits<double>::infinity();
+        return best;
+    }
+    if (best.status == LpStatus::Unbounded) {
+        for (std::size_t j = 0; j < n; ++j) best.ray[j] *= S[j];
+        const double slope = -dot(lp.c, best.ray);
+        for (double& v : best.ray) v /= slope;
+        best.objective = -std::numeric_limits<double>::infinity();
+        return best;
+    }
     for (std::size_t i = 0; i < best.y.size(); ++i) best.y[i] *= gamma * R[i];
     best.objective = lp.offset + (best.x.empty() ? 0.0 : dot(lp.c, best.x));
     if (best.x.empty()) best.primal_error = best.dual_error = best.gap = best_error;

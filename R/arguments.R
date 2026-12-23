@@ -1,21 +1,21 @@
 # Checks and conversions of the arguments.  The C code relies on them: what it receives must be a matrix or a
-# vector of doubles of the right size.
+# vector of doubles (or of complex numbers, where they are allowed) of the right size.
 
 wrong <- function(...) stop(sprintf(...), call. = FALSE)
 
 # For the messages: "factor", or "complex" also when x is a matrix.
 kind_of <- function(x) if (is.object(x)) class(x)[1] else typeof(x)
 
-# Numbers as doubles, without attributes except the dimensions.
-as_reals <- function(x, name) {
+# Numbers as doubles, or as complex numbers with `complex = TRUE`, without attributes except the dimensions.
+as_numbers <- function(x, name, complex = FALSE) {
   if (inherits(x, "integer64")) {
     wrong("%s contains numbers of class integer64: convert them with as.double()", name)
   }
-  if (!is.numeric(x) && !is.logical(x)) { # no texts, no factors, no complex numbers
-    wrong("%s must contain real numbers, not %s", name, kind_of(x))
+  if (!is.numeric(x) && !is.logical(x) && !(complex && is.complex(x))) { # no texts, no factors
+    wrong("%s must contain %snumbers, not %s", name, if (complex) "" else "real ", kind_of(x))
   }
   size <- dim(x)
-  x <- as.double(x)
+  x <- if (complex) as.complex(x) else as.double(x)
   # The library checks this as well, but it cannot say the name that the argument has in R.
   if (!all(is.finite(x))) wrong("%s contains NA, NaN or infinity", name)
   dim(x) <- size
@@ -23,22 +23,27 @@ as_reals <- function(x, name) {
 }
 
 # Input matrix, of the given size where one is given.
-as_real_matrix <- function(x, name, rows = NULL, columns = NULL) {
+as_real_matrix <- function(x, name, rows = NULL, columns = NULL, complex = FALSE) {
   if (is.data.frame(x)) x <- as.matrix(x)
   if (length(dim(x)) != 2L || isS4(x)) wrong("%s must be a matrix; if it is of another kind, use as.matrix()", name)
-  x <- as_reals(x, name)
+  x <- as_numbers(x, name, complex)
   if (!is.null(rows) && nrow(x) != rows) wrong("%s must have %d rows, not %d", name, rows, nrow(x))
   if (!is.null(columns) && ncol(x) != columns) wrong("%s must have %d columns, not %d", name, columns, ncol(x))
   x
 }
 
 # Input vector of the given length.  A matrix with one column, or with one row, is accepted.
-as_real_vector <- function(x, name, size) {
+as_real_vector <- function(x, name, size, complex = FALSE) {
   if (length(dim(x)) == 2L && min(dim(x)) > 1L) wrong("%s must be a vector, not a matrix", name)
-  x <- as_reals(x, name)
+  x <- as_numbers(x, name, complex)
   dim(x) <- NULL
   if (length(x) != size) wrong("%s must have %d elements, not %d", name, size, length(x))
   x
+}
+
+# True if one of the arguments (matrices, vectors, data frames) contains complex numbers.
+any_complex <- function(...) {
+  any(vapply(list(...), function(x) is.complex(if (is.data.frame(x)) as.matrix(x) else x), NA))
 }
 
 # Symmetric matrix.  The library assumes the symmetry; rounding errors are forgiven.
@@ -69,7 +74,7 @@ as_rows <- function(x, name) {
     # entries (the other half of a symmetric matrix, a unit diagonal), by rows.
     for (kind in c("CsparseMatrix", "dMatrix", "generalMatrix", "RsparseMatrix")) x <- as(x, kind)
     return(list(
-      m = x@Dim[1], n = x@Dim[2], row_ptr = x@p, col = x@j, val = as_reals(x@x, name), names = x@Dimnames[[2]]
+      m = x@Dim[1], n = x@Dim[2], row_ptr = x@p, col = x@j, val = as_numbers(x@x, name), names = x@Dimnames[[2]]
     ))
   }
   unknowns <- colnames(x)

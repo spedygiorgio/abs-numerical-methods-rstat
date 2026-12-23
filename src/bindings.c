@@ -9,6 +9,8 @@
  * followed by the results.  No R error leaves these functions while the library is at work, so nothing is left
  * allocated; for the errors of the functions written by the user see "functions written in R" below.
  *
+ * Complex numbers are pairs (real part, imaginary part) for both R and ABSPACK.
+ *
  * R stores matrices by columns, as ABSPACK does: no copy is needed.  The indices of sparse matrices are copied,
  * because those of R have 32 bits and those of ABSPACK 64.
  */
@@ -38,6 +40,13 @@ static const double *optional(SEXP x) { return isNull(x) ? NULL : REAL(x); }
 static SEXP nan_vector(R_xlen_t n) {
     SEXP x = allocVector(REALSXP, n);
     for (R_xlen_t i = 0; i < n; ++i) REAL(x)[i] = R_NaN;
+    return x;
+}
+
+static SEXP nan_complex_matrix(int rows, int columns) {
+    SEXP x = PROTECT(allocMatrix(CPLXSXP, rows, columns));
+    for (R_xlen_t i = 0; i < XLENGTH(x); ++i) COMPLEX(x)[i].r = COMPLEX(x)[i].i = R_NaN;
+    UNPROTECT(1);
     return x;
 }
 
@@ -117,13 +126,38 @@ static SEXP bind_system(SEXP method, SEXP A, SEXP B, SEXP dep_tol, SEXP res_tol)
     return list;
 }
 
-/* Rank of A and, if `basis` is true, an n x n matrix whose first n - rank columns are the basis. */
+/* The same for complex A and B.  method: 0 absp_zsolve, 1 absp_zminnorm, 2 absp_zlstsq. */
+static SEXP bind_complex_system(SEXP method, SEXP A, SEXP B, SEXP dep_tol, SEXP res_tol) {
+    const int m = nrows(A), n = ncols(A), nrhs = ncols(B);
+    const double dt = asReal(dep_tol), rt = asReal(res_tol);
+    const double *a = (const double *)COMPLEX(A), *b = (const double *)COMPLEX(B);
+    SEXP X = PROTECT(nan_complex_matrix(n, nrhs));
+    double *x = (double *)COMPLEX(X);
+    absp_int rank = 0;
+    int status = ABSP_INTERNAL;
+    switch (asInteger(method)) {
+    case 0: status = absp_zsolve(m, n, nrhs, a, leading(m), b, leading(m), dt, rt, x, leading(n), &rank); break;
+    case 1: status = absp_zminnorm(m, n, nrhs, a, leading(m), b, leading(m), dt, rt, x, leading(n), &rank); break;
+    case 2: status = absp_zlstsq(m, n, nrhs, a, leading(m), b, leading(m), dt, x, leading(n), &rank); break;
+    }
+    const char *names[] = {"x", "rank", NULL};
+    SEXP rank_r = PROTECT(count(rank));
+    SEXP results[] = {X, rank_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(2);
+    return list;
+}
+
+/* A is real or complex.  Rank of A and, if `basis` is true, an n x n matrix whose first n - rank columns are the basis. */
 static SEXP bind_nullspace(SEXP A, SEXP dep_tol, SEXP basis) {
     const int m = nrows(A), n = ncols(A);
-    SEXP Z = PROTECT(asLogical(basis) ? nan_matrix(n, n) : R_NilValue);
+    const int complex = isComplex(A);
+    SEXP Z = PROTECT(!asLogical(basis) ? R_NilValue : complex ? nan_complex_matrix(n, n) : nan_matrix(n, n));
     absp_int rank = 0;
-    const int status = absp_dnullspace(m, n, REAL(A), leading(m), asReal(dep_tol),
-                                       isNull(Z) ? NULL : REAL(Z), leading(n), &rank);
+    const int status =
+        complex ? absp_znullspace(m, n, (const double *)COMPLEX(A), leading(m), asReal(dep_tol),
+                                  isNull(Z) ? NULL : (double *)COMPLEX(Z), leading(n), &rank)
+                : absp_dnullspace(m, n, REAL(A), leading(m), asReal(dep_tol), isNull(Z) ? NULL : REAL(Z), leading(n), &rank);
     const char *names[] = {"Z", "rank", NULL};
     SEXP rank_r = PROTECT(count(rank));
     SEXP results[] = {Z, rank_r};
@@ -451,6 +485,46 @@ static SEXP bind_nonlinear_lstsq(SEXP method, SEXP m, SEXP f, SEXP derivatives, 
     return list;
 }
 
+typedef struct {
+    r_calls calls;
+    SEXP f, gradient; /* f(x, NULL): one number;  gradient(x, NULL): n numbers */
+    absp_int n;
+} objective_data;
+
+static int call_objective(const double *x, double *f, double *gradient, void *data) {
+    objective_data *o = (objective_data *)data;
+    const R_xlen_t n = (R_xlen_t)o->n;
+    r_call value = {o->f, x, NULL, n, 0, 1, -1, f};
+    if (call_r(&o->calls, &value)) return 1;
+    if (!gradient) return 0;
+    if (!R_FINITE(*f)) { /* not defined here: the library does not use the gradient, and the user's function might fail */
+        for (R_xlen_t i = 0; i < n; ++i) gradient[i] = R_NaN;
+        return 0;
+    }
+    r_call slope = {o->gradient, x, NULL, n, 0, n, -1, gradient};
+    return call_r(&o->calls, &slope);
+}
+
+static SEXP bind_minimize(SEXP f, SEXP gradient, SEXP A, SEXP b, SEXP C, SEXP d, SEXP x0, SEXP tol, SEXP max_iter) {
+    const absp_int n = XLENGTH(x0);
+    const int m = nrows(A), k = nrows(C);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)n)), y = PROTECT(nan_vector(m)), z = PROTECT(nan_vector(k));
+    objective_data o = {{PROTECT(R_MakeUnwindCont()), 0}, f, gradient, n};
+    double value = R_NaN;
+    absp_int iterations = 0, evaluations = 0;
+    const int status = absp_dminimize(n, m, k, call_objective, isNull(gradient) ? 0 : 1, &o, REAL(A), leading(m), REAL(b),
+                                      REAL(C), leading(k), REAL(d), REAL(x0), asReal(tol), asInteger(max_iter), REAL(x),
+                                      REAL(y), REAL(z), &value, &iterations, &evaluations);
+    finish_jump(&o.calls);
+    const char *names[] = {"x", "y", "z", "value", "iterations", "evaluations", NULL};
+    SEXP value_r = PROTECT(ScalarReal(value)), iterations_r = PROTECT(count(iterations));
+    SEXP evaluations_r = PROTECT(count(evaluations));
+    SEXP results[] = {x, y, z, value_r, iterations_r, evaluations_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(7);
+    return list;
+}
+
 /* ---- equations arriving one at a time ------------------------------------------------------------ */
 
 /* Called by R when the stream is no longer reachable. */
@@ -656,6 +730,7 @@ static SEXP bind_hermite(SEXP A, SEXP reduction) {
 static const R_CallMethodDef entries[] = {
     ENTRY(bind_info, 0),
     ENTRY(bind_system, 5),
+    ENTRY(bind_complex_system, 5),
     ENTRY(bind_nullspace, 3),
     ENTRY(bind_kkt, 6),
     ENTRY(bind_qp, 9),
@@ -667,6 +742,7 @@ static const R_CallMethodDef entries[] = {
     ENTRY(bind_krylov, 8),
     ENTRY(bind_nonlinear, 8),
     ENTRY(bind_nonlinear_lstsq, 7),
+    ENTRY(bind_minimize, 9),
     ENTRY(bind_stream_create, 4),
     ENTRY(bind_stream_add, 3),
     ENTRY(bind_stream_solution, 2),

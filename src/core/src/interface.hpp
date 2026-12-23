@@ -9,6 +9,7 @@
 #include <string>
 
 #include "absla/matrix.hpp"
+#include "absla/quadratic_programming.hpp"
 #include "abspack.h"
 #include "kernels.hpp"
 
@@ -34,17 +35,49 @@ inline void require(bool ok, int position, const char* what) {
 }
 
 // Checks an input matrix: not NULL unless empty, finite entries.
-inline void check_input(const double* A, Int m, Int n, Int lda, int position, const char* what) {
+template <class T>
+void check_input(const T* A, Int m, Int n, Int lda, int position, const char* what) {
     if (m == 0 || n == 0) return;
     require(A != nullptr, position, what);
     for (Int j = 0; j < n; ++j)
-        for (Int i = 0; i < m; ++i) require(std::isfinite(A[i + j * lda]), position, what);
+        for (Int i = 0; i < m; ++i) require(finite(A[i + j * lda]), position, what);
 }
-inline void check_output(const double* A, Int m, Int n, int position, const char* what) {
+template <class T>
+void check_output(const T* A, Int m, Int n, int position, const char* what) {
     require(A != nullptr || m == 0 || n == 0, position, what);
 }
 inline void check_ld(Int ld, Int rows, int position, const char* what) {
     require(ld >= std::max<Int>(1, rows), position, what);
+}
+
+// The constraints A x = b, C x <= d.  `first` is the position of A in the argument list; lda, b, C, ldc, d follow.
+inline void check_constraints(Int n, Int m, Int k, const double* A, Int lda, const double* b, const double* C, Int ldc,
+                              const double* d, int first) {
+    require(n >= 0, 1, "n must be >= 0");
+    require(m >= 0, 2, "m must be >= 0");
+    require(k >= 0, 3, "k must be >= 0");
+    check_ld(lda, m, first + 1, "lda must be >= max(1,m)");
+    check_ld(ldc, k, first + 4, "ldc must be >= max(1,k)");
+    check_input(A, m, n, lda, first, "A is NULL or contains NaN or infinity");
+    check_input(b, m, 1, m, first + 2, "b is NULL or contains NaN or infinity");
+    check_input(C, k, n, ldc, first + 3, "C is NULL or contains NaN or infinity");
+    check_input(d, k, 1, k, first + 5, "d is NULL or contains NaN or infinity");
+}
+
+// The same constraints in the form of the core:  A x = b first, then  -C x >= -d.
+inline absla::LinearConstraints constraint_rows(Int n, Int m, Int k, const double* A, Int lda, const double* b,
+                                                const double* C, Int ldc, const double* d) {
+    absla::LinearConstraints rows;
+    rows.A = absla::Matrix(static_cast<std::size_t>(m + k), static_cast<std::size_t>(n));
+    rows.b.resize(static_cast<std::size_t>(m + k));
+    rows.equalities = static_cast<std::size_t>(m);
+    for (Int j = 0; j < n; ++j) {
+        for (Int i = 0; i < m; ++i) rows.A(i, j) = A[i + j * lda];
+        for (Int i = 0; i < k; ++i) rows.A(m + i, j) = -C[i + j * ldc];
+    }
+    for (Int i = 0; i < m; ++i) rows.b[i] = b[i];
+    for (Int i = 0; i < k; ++i) rows.b[m + i] = -d[i];
+    return rows;
 }
 
 inline int report(int status) {

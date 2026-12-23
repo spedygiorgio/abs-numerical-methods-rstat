@@ -49,7 +49,7 @@ absp_kkt <- function(G, g, C = NULL, c = NULL, dep_tol = NULL, res_tol = NULL) {
 #' @param A,b The equations: a matrix with `n` columns and a vector. Give both or neither. Redundant rows are
 #'   accepted.
 #' @param C,d The inequalities `C x <= d`, in the same form. Write `a'x >= beta` as `-a'x <= -beta`.
-#' @param tol Violation accepted, for rows scaled to norm 1, relative to `1 + |right-hand side| + max|x|`.
+#' @param tol Violation accepted, for rows scaled to norm 1, relative to `|right-hand side| + max|x|`.
 #' @param dep_tol As in [absp_solve()], for the constraints. The default, `NULL`, is `1e-10`.
 #' @param max_iter Largest number of steps. The default, `NULL`, is `50 + 20 (m + k + n)`, with `m` equations and
 #'   `k` inequalities.
@@ -141,14 +141,24 @@ absp_feasible <- function(A = NULL, b = NULL, C = NULL, d = NULL, tol = 1e-10, d
 #'   \item{objective}{value of `c'x`}
 #'   \item{iterations}{iterations of the method}
 #' @section Errors:
-#' `absp_not_converged`: the `result` of the error is the best point found. Infeasible and unbounded problems end
-#' here too: the method does not tell them apart. See [absp_errors].
+#' `absp_incompatible`: no `x` satisfies the constraints. The element `y` of the `result` of the error proves it. Let
+#' `g = A'y`, and let `s` be the sum of `upper_j max(g_j, 0)` over the finite upper bounds: `g_j <= 0` where there is no
+#' upper bound, and `b'y - s = 1`, while a solution would give `b'y = g'x <= s`.
+#'
+#' `absp_unbounded`: the constraints have solutions, but `c'x` decreases without limit. The `x` of the `result` is **not** a
+#' solution: it is the direction that proves it, with `A x = 0`, `x >= 0`, `c'x = -1` and `x_j = 0` where `upper_j` is
+#' finite.
+#'
+#' `absp_not_converged`: the `result` is the best point found. See [absp_errors].
 #' @examples
 #' # Maximise 3 x + 5 y with x <= 4, 2 y <= 12, 3 x + 2 y <= 18, x and y >= 0
 #' A <- cbind(rbind(c(1, 0), c(0, 2), c(3, 2)), diag(3))
 #' r <- absp_lp(A, b = c(4, 12, 18), c = c(-3, -5, 0, 0, 0))
 #' r$x[1:2]
 #' -r$objective
+#'
+#' # Maximise x with x = y: no limit, in the direction (1, 1)
+#' tryCatch(absp_lp(rbind(c(1, -1)), 0, c(-1, 0)), absp_unbounded = function(e) e$result$x)
 #' @export
 absp_lp <- function(A, b, c, upper = NULL, tol = 1e-8, max_iter = 100) {
   unknowns <- colnames(A)

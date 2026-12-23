@@ -135,7 +135,21 @@ test_that("lp", {
   expect_error(absp_lp(matrix(0, 0, 2), numeric(), c(1, 1)), "at least one")
 
   expect_length(error_of(wyndor(max_iter = 1))$result$x, 5)
-  # x + y = -1 has no solution with x, y >= 0; then x - y = 0, minimise -x: unbounded.
-  expect_error(absp_lp(t(c(1, 1)), -1, c(1, 1)), class = "absp_not_converged")
-  expect_error(absp_lp(t(c(1, -1)), 0, c(-1, 0)), class = "absp_not_converged")
+  expect_s3_class(error_of(wyndor(max_iter = 1)), "absp_not_converged")
+})
+
+test_that("lp: the proofs that there is no solution are those of the documentation", {
+  A <- rbind(c(1, 1, 1), c(1, -1, 0))
+  b <- c(9, 1) # the largest sum is 2 + 1 + 3
+  e <- error_of(absp_lp(A, b, c(1, 1, 1), c(2, Inf, 3)))
+  expect_s3_class(e, "absp_incompatible")
+  g <- drop(t(A) %*% e$result$y)
+  expect_lte(g[2], 1e-9)
+  expect_equal(sum(b * e$result$y) - 2 * max(g[1], 0) - 3 * max(g[3], 0), 1)
+  expect_true(all(is.nan(e$result$x)) && e$result$objective == Inf)
+
+  e <- error_of(absp_lp(t(c(1, -1, 0)), 0, c(-1, 0, 0), c(Inf, Inf, 3)))
+  expect_s3_class(e, c("absp_unbounded", "absp_error", "error", "condition"), exact = TRUE)
+  expect_equal(e$result$x, c(1, 1, 0))
+  expect_true(is.nan(e$result$y) && e$result$objective == -Inf)
 })

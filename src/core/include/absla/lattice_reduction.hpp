@@ -19,6 +19,7 @@
 #pragma once
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "bigint.hpp"
@@ -41,6 +42,10 @@ struct IntegerGramSchmidt {
             d.push_back(last);
         }
     }
+    // The numbers d and lambda of this same basis are already known: no computation.
+    IntegerGramSchmidt(std::vector<IntegerVector>& basis, std::vector<BigInt> known_d, std::vector<std::vector<BigInt>> known_lambda)
+        : b(basis), d(std::move(known_d)), lambda(std::move(known_lambda)) {}
+
     // The lambda coefficients of a vector v against the first d.size()-1 vectors of the basis,
     // followed, when v itself is the next vector of the basis, by the new d.
     std::vector<BigInt> coefficients(const IntegerVector& v) const {
@@ -77,12 +82,9 @@ struct IntegerGramSchmidt {
     }
 };
 
-}  // namespace detail
-
-// Replaces a basis (linearly independent vectors) by an LLL-reduced basis of the same lattice.
-inline void lll_reduce(std::vector<IntegerVector>& basis) {
-    if (basis.empty()) return;
-    detail::IntegerGramSchmidt g(basis);
+// LLL on the basis g.b.  At the end the numbers in g are those of the new basis.
+inline void lll_reduce(IntegerGramSchmidt& g) {
+    std::vector<IntegerVector>& basis = g.b;
     std::size_t k = 1;
     while (k < basis.size()) {
         g.reduce(basis[k], g.lambda[k], k - 1);
@@ -98,16 +100,28 @@ inline void lll_reduce(std::vector<IntegerVector>& basis) {
     }
 }
 
+// Subtracts from v an integer combination of the basis that makes it short (nearest plane method of Babai).
+inline void shorten(IntegerVector& v, const IntegerGramSchmidt& g) {
+    std::vector<BigInt> l = g.coefficients(v);
+    for (std::size_t j = g.b.size(); j-- > 0;) g.reduce(v, l, j);
+}
+
+}  // namespace detail
+
+// Replaces a basis (linearly independent vectors) by an LLL-reduced basis of the same lattice.
+inline void lll_reduce(std::vector<IntegerVector>& basis) {
+    if (basis.empty()) return;
+    detail::IntegerGramSchmidt g(basis);
+    detail::lll_reduce(g);
+}
+
 // Subtracts from each vector an integer combination of the basis that makes it short (nearest plane
 // method of Babai).  With an LLL-reduced basis the result is usually close to the shortest one, but
 // it is not guaranteed to be the shortest.
 inline void shorten(std::vector<IntegerVector*> vectors, std::vector<IntegerVector>& basis) {
     if (basis.empty()) return;
     const detail::IntegerGramSchmidt g(basis);
-    for (IntegerVector* v : vectors) {
-        std::vector<BigInt> l = g.coefficients(*v);
-        for (std::size_t j = basis.size(); j-- > 0;) g.reduce(*v, l, j);
-    }
+    for (IntegerVector* v : vectors) detail::shorten(*v, g);
 }
 
 }  // namespace absla

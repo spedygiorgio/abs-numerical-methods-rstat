@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "level2.hpp"
 #include "matrix.hpp"
 
 namespace absla {
@@ -114,11 +115,10 @@ public:
         const double beta = v[0] > 0 ? -part : part;   // this sign avoids cancellation in v[0]
         const double h = part * (part + std::fabs(v[0]));
         v[0] -= beta;
-        for (std::size_t i = 0; i < n_; ++i) {
-            double* Ji = J_.row(i) + m_;
-            const double f = dot(Ji, v.data(), v.size()) / h;
-            for (std::size_t c = 0; c < v.size(); ++c) Ji[c] -= f * v[c];
-        }
+        Vector f(n_, 0.0);
+        detail::add_product(1.0, J_.data.data() + m_, n_, v.size(), n_, v.data(), f.data());
+        for (double& t : f) t /= h;
+        detail::add_outer(-1.0, f.data(), v.data(), J_.data.data() + m_, n_, v.size(), n_);
         for (std::size_t t = 0; t < m_; ++t) R_(t, m_) = d[t];
         R_(m_, m_) = beta;
         ++m_;
@@ -144,7 +144,24 @@ public:
                 R_(t + 1, c) = co[t] * q - si[t] * p;
             }
         }
-        for (std::size_t i = 0; i < n_; ++i) {         // the same rotations on the columns of J
+        // The same rotations on the columns of J.  In one row each rotation waits for the previous one, so the
+        // processor works on several rows together; `carry` is the entry t+1 on its way to the next rotation.
+        constexpr std::size_t width = 8;
+        std::size_t i = 0;
+        for (; i + width <= n_; i += width) {
+            double* Ji = J_.row(i);
+            double carry[width];
+            for (std::size_t l = 0; l < width; ++l) carry[l] = Ji[l * n_ + k];
+            for (std::size_t t = k; t < m_; ++t) {
+                const double c = co[t], s = si[t];
+                double q[width];
+                for (std::size_t l = 0; l < width; ++l) q[l] = Ji[l * n_ + t + 1];
+                for (std::size_t l = 0; l < width; ++l) Ji[l * n_ + t] = c * carry[l] + s * q[l];
+                for (std::size_t l = 0; l < width; ++l) carry[l] = c * q[l] - s * carry[l];
+            }
+            for (std::size_t l = 0; l < width; ++l) Ji[l * n_ + m_] = carry[l];
+        }
+        for (; i < n_; ++i) {
             double* Ji = J_.row(i);
             for (std::size_t t = k; t < m_; ++t) {
                 const double p = Ji[t], q = Ji[t + 1];
@@ -169,10 +186,7 @@ public:
         const double t = std::sqrt(sy / ww);
         Vector c(n_);
         for (std::size_t j = 0; j < n_; ++j) c[j] = (t * w0[j] - Jty[j]) / sy;
-        for (std::size_t i = 0; i < n_; ++i) {
-            double* Ji = J_.row(i);
-            for (std::size_t j = 0; j < n_; ++j) Ji[j] += s[i] * c[j];
-        }
+        detail::add_outer(1.0, s.data(), c.data(), J_.data.data(), n_, n_, n_);
         return true;                                     // R = (A P)^T is still valid, since A s = 0
     }
 
@@ -184,9 +198,10 @@ public:
 
     // H g.  The feasible descent direction of Xia (= Goldfarb-Idnani) is  d = -apply(g).
     Vector apply(const Vector& g) const {
-        Vector d = apply_JT(g.data());
-        std::fill(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(m_), 0.0);
-        return matvec(J_, d);
+        const Vector d = apply_JT(g.data());
+        Vector h(n_, 0.0);                               // only the columns P* of J
+        detail::add_product(1.0, J_.data.data() + m_, n_, n_ - m_, n_, d.data() + m_, h.data());
+        return h;
     }
     // The multipliers lambda = S g = R^{-1} P^T g  (8.20): if g is a combination A^T lambda of the
     // rows held these are its coefficients, otherwise those of the best fit in the G^{-1} norm.
@@ -196,9 +211,10 @@ public:
     }
     // The point  S^T b = P L^{-1} b,  L = R^T:  solution of A x = b with the smallest x^T G x.
     Vector particular_solution(const Vector& b) const {
-        Vector y = solve_RT(b);
-        y.resize(n_, 0.0);
-        return matvec(J_, y);
+        const Vector y = solve_RT(b);
+        Vector x(n_, 0.0);                               // only the columns P of J
+        detail::add_product(1.0, J_.data.data(), n_, m_, n_, y.data(), x.data());
+        return x;
     }
     // The vector u of the rank-one correction caused by the removal of row k (see the top of the
     // file).  yy receives y^T y, so that H_after = H_before + u u^T / yy.
@@ -213,16 +229,15 @@ public:
     // y = J^T a;  the first rank() entries are P^T a, the others P*^T a.
     Vector apply_JT(const double* a) const {
         Vector y(n_, 0.0);
-        for (std::size_t i = 0; i < n_; ++i) {
-            const double ai = a[i];
-            if (ai == 0.0) continue;
-            const double* Ji = J_.row(i);
-            for (std::size_t c = 0; c < n_; ++c) y[c] += ai * Ji[c];
-        }
+        detail::add_product_T(1.0, J_.data.data(), n_, n_, n_, a, y.data());
         return y;
     }
     // J y  (n entries).
-    Vector apply_J(const Vector& y) const { return matvec(J_, y); }
+    Vector apply_J(const Vector& y) const {
+        Vector x(n_, 0.0);
+        detail::add_product(1.0, J_.data.data(), n_, n_, n_, y.data(), x.data());
+        return x;
+    }
     // Solve R z = d (d has at least rank() entries).
     Vector solve_R(const double* d) const {
         Vector z(d, d + m_);

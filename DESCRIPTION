@@ -8,11 +8,12 @@ Authors@R:
 Description: The ABS methods of Abaffy, Broyden and Spedicato (1984)
     <doi:10.1007/BF01391414> for linear systems of any shape and rank, least
     squares, null spaces, sparse matrices and iterative methods, nonlinear
-    equations and nonlinear least squares, quadratic and linear programming,
-    linear inequalities, systems with a random right-hand side and systems in
-    integers. The equations of a system can also arrive one at a time, and be
-    removed or changed, without solving it again from scratch. The package
-    contains the compiled library 'ABSPACK 2' and calls its C interface.
+    equations and nonlinear least squares, optimisation under linear
+    constraints, quadratic and linear programming, linear inequalities,
+    systems with a random right-hand side and systems in integers. The
+    equations of a system can also arrive one at a time, and be removed or
+    changed, without solving it again from scratch. The package contains the
+    compiled library 'ABSPACK 2' and calls its C interface.
 License: Apache License (>= 2)
 URL: https://github.com/spedygiorgio/abs-numerical-methods-rstat,
     https://github.com/spedygiorgio/abs-numerical-methods-core

@@ -237,6 +237,49 @@ inline bool damped_normal_solve(Matrix S, const Vector& g, double mu, Vector& s,
     return true;
 }
 
+// The Levenberg-Marquardt step of section C from a point where the Jacobian is J and ||F||_2 = phi.  try_point(s) moves
+// by s and returns the new ||F||_2.  mu grows until the decrease is sufficient.
+enum class LmOutcome { Accepted, Stationary, NoDecrease, NotFinite };
+template <class TryPoint>
+LmOutcome levenberg_marquardt(const Matrix& J, const Vector& F, double phi, const RobustOptions& ro, NonlinearStats& st,
+                              TryPoint try_point) {
+    const std::size_t n = J.rows;
+    Matrix S(n, n, 0.0);                 // J^T J
+    Vector g(n, 0.0), s;                 // J^T F
+    double jj = 0.0;
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t r = 0; r < n; ++r) {
+            g[r] += J(i, r) * F[i];
+            for (std::size_t c = 0; c < n; ++c) S(r, c) += J(i, r) * J(i, c);
+            jj += J(i, r) * J(i, r);
+        }
+    st.multiplications += static_cast<long long>(n * n * n / 2 + n * n);
+    const double gn = norm(g);
+    if (!std::isfinite(gn)) return LmOutcome::NotFinite;
+    if (gn <= ro.stationary_tol * std::sqrt(jj) * phi) return LmOutcome::Stationary;
+    for (double mu = 1e-3; mu <= 1e12; mu *= 10.0) {
+        if (!damped_normal_solve(S, g, mu, s, st)) continue;
+        const double phiz = try_point(s);
+        // sufficient decrease measured on the slope: d(phi^2)/ds = 2 g^T s < 0
+        if (phiz * phiz <= phi * phi + 2.0 * ro.armijo * dot(g, s) && phiz < phi) return LmOutcome::Accepted;
+    }
+    return LmOutcome::NoDecrease;        // none at working precision
+}
+inline NonlinearStop stop_after(LmOutcome lm) {
+    return lm == LmOutcome::Stationary ? NonlinearStop::LocalMinimum
+         : lm == LmOutcome::NotFinite  ? NonlinearStop::Breakdown : NonlinearStop::SmallStep;
+}
+
+// 2-norm of F, the quantity that every step decreases.  Overflow or NaN counts as "too large".
+inline double merit(const Vector& F) {
+    const double big = inf_norm(F);  // scaled, so that the squares do not overflow
+    if (big == 0.0) return 0.0;
+    double s = 0.0;
+    for (double v : F) s += (v / big) * (v / big);
+    const double v = big * std::sqrt(s);
+    return std::isfinite(v) ? v : std::numeric_limits<double>::infinity();
+}
+
 }  // namespace detail_nl
 
 // ------------------------------------------------------------------------------------------------
@@ -292,15 +335,6 @@ inline RobustResult solve_nonlinear_robust(const NonlinearSystem& sys, Vector x0
         for (std::size_t i = 0; i < n; ++i) r[i] = cur.f(i, y);
         st.component_evals += static_cast<long long>(n);
         return r;
-    };
-    // 2-norm of F, the quantity that every step decreases.  Overflow or NaN counts as "too large".
-    auto merit = [](const Vector& F) {
-        const double big = inf_norm(F);  // scaled, so that the squares do not overflow
-        if (big == 0.0) return 0.0;
-        double s = 0.0;
-        for (double v : F) s += (v / big) * (v / big);
-        const double v = big * std::sqrt(s);
-        return std::isfinite(v) ? v : std::numeric_limits<double>::infinity();
     };
 
     Vector x = std::move(x0);
@@ -393,30 +427,14 @@ inline RobustResult solve_nonlinear_robust(const NonlinearSystem& sys, Vector x0
             Matrix J(n, n);
             Evaluator ev(cur, opt, st);
             for (std::size_t i = 0; i < n; ++i) ev.gradient(i, x, Fx[i], J.row(i));
-            Matrix S(n, n, 0.0);
-            Vector g(n, 0.0);
-            double jj = 0.0;
-            for (std::size_t i = 0; i < n; ++i)
-                for (std::size_t r = 0; r < n; ++r) {
-                    g[r] += J(i, r) * Fx[i];
-                    for (std::size_t c = 0; c < n; ++c) S(r, c) += J(i, r) * J(i, c);
-                    jj += J(i, r) * J(i, r);
-                }
-            st.multiplications += static_cast<long long>(n * n * n / 2 + n * n);
-            const double gn = norm(g);
-            if (!std::isfinite(gn)) return finish(NonlinearStop::Breakdown);
-            if (gn <= ro.stationary_tol * std::sqrt(jj) * phi) return finish(NonlinearStop::LocalMinimum);
-            Vector s;
-            for (double mu = 1e-3; !accepted && mu <= 1e12; mu *= 10.0) {
-                if (!damped_normal_solve(S, g, mu, s, st)) continue;
+            const auto try_point = [&](const Vector& s) {
                 z = x;
                 for (std::size_t j = 0; j < n; ++j) z[j] += s[j];
                 Fz = evalF(z);
-                phiz = merit(Fz);
-                // sufficient decrease measured on the slope: d(phi^2)/ds = 2 g^T s < 0
-                accepted = phiz * phiz <= phi * phi + 2.0 * ro.armijo * dot(g, s) && phiz < phi;
-            }
-            if (!accepted) return finish(NonlinearStop::SmallStep);  // no decrease at working precision
+                return phiz = merit(Fz);
+            };
+            const LmOutcome lm = levenberg_marquardt(J, Fx, phi, ro, st, try_point);
+            if (lm != LmOutcome::Accepted) return finish(stop_after(lm));
             ++res.fallback_steps;
         }
         if (!full) ++res.damped_iterations;

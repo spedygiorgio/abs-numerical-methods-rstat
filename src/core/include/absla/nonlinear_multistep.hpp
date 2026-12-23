@@ -385,6 +385,117 @@ struct UpdatableQr {
     }
 };
 
+// ---- the matrix of a quasi-Newton method, in the form each method needs ---------------------
+class QuasiNewtonMatrix {
+public:
+    QuasiNewtonMatrix(std::size_t n_, QuasiNewtonForm form_) : A(n_, n_), n(n_), form(form_), B(n_, n_) {}
+
+    // Compute the Jacobian at x and factorise it.  False if it is singular (N8 only).
+    // Afterwards A is the Jacobian at x; the later updates change A only for N7.
+    bool start(Evaluator& ev, const Vector& x, const Vector& Fx) {
+        NonlinearStats& st = ev.st;
+        for (std::size_t i = 0; i < n; ++i) ev.gradient(i, x, Fx[i], A.row(i));
+        if (form == QuasiNewtonForm::InverseN8) {
+            DenseLu lu;
+            if (!lu.factor(A, st)) return false;
+            for (std::size_t c = 0; c < n; ++c) {
+                Vector col = lu.solve(unit(n, c), st);
+                for (std::size_t r = 0; r < n; ++r) B(r, c) = col[r];
+            }
+        } else if (form == QuasiNewtonForm::QRN9) {
+            qr.factor(transpose(A), st);
+        }
+        return true;
+    }
+
+    // One pass over the equations, moving y; F0 = F at the incoming y, used only if not moving.
+    bool sweep(Evaluator& ev, Vector& y, const Vector& F0, bool moving) const {
+        NonlinearStats& st = ev.st;
+        const Vector y1 = y;
+        if (form == QuasiNewtonForm::GeneralN7) {
+            // Full Huang sweep with the fixed rows of A, modified (reprojected) directions.
+            Matrix H = Matrix::identity(n);
+            Vector s(n), p(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                const double fi = moving ? ev.f(i, y) : F0[i] + dot(A.row(i), y.data(), n) - dot(A.row(i), y1.data(), n);
+                for (std::size_t r = 0; r < n; ++r) s[r] = dot(H.row(r), A.row(i), n);
+                for (std::size_t r = 0; r < n; ++r) p[r] = dot(H.row(r), s.data(), n);
+                const double d = dot(p.data(), A.row(i), n), pp = dot(p, p);
+                if (!(pp > 0.0) || d == 0.0) return false;
+                for (std::size_t q = 0; q < n; ++q) y[q] -= fi / d * p[q];
+                for (std::size_t r = 0; r < n; ++r)
+                    for (std::size_t c = 0; c < n; ++c) H(r, c) -= p[r] * p[c] / pp;
+                st.multiplications += static_cast<long long>(3 * n * n);
+            }
+            return true;
+        }
+        const bool inv = form == QuasiNewtonForm::InverseN8;
+        const Matrix& P = inv ? B : qr.Q;
+        // Classical (frozen) QR form only: c solves R^T c = F by forward substitution.  The
+        // moving form does this implicitly, because f_i(y_i) contains the earlier corrections.
+        Vector c(n, 0.0);
+        for (std::size_t i = 0; i < n; ++i) {
+            double alpha = moving ? ev.f(i, y) : F0[i];
+            if (!inv) {
+                if (qr.R(i, i) == 0.0) return false;
+                if (!moving) {
+                    for (std::size_t j = 0; j < i; ++j) alpha -= qr.R(j, i) * c[j];
+                    st.multiplications += static_cast<long long>(i);
+                }
+                alpha /= qr.R(i, i);
+                c[i] = alpha;
+            }
+            for (std::size_t q = 0; q < n; ++q) y[q] -= alpha * P(q, i);
+            st.multiplications += static_cast<long long>(n);
+        }
+        return true;
+    }
+
+    // Broyden's update for the step from xold to x.
+    void update(const Vector& xold, const Vector& Fold, const Vector& x, const Vector& Fx, NonlinearStats& st) {
+        Vector s(n), Y(n);
+        for (std::size_t i = 0; i < n; ++i) { s[i] = x[i] - xold[i]; Y[i] = Fx[i] - Fold[i]; }
+        const double ss = dot(s, s);
+        if (!(ss > 0.0)) return;
+        if (form == QuasiNewtonForm::InverseN8) {
+            // Sherman-Morrison: B <- B + (s - B Y) (s^T B) / (s^T B Y)
+            Vector BY = matvec(B, Y), sB = matTvec(B, s);
+            const double den = dot(s, BY);
+            st.multiplications += static_cast<long long>(3 * n * n + n);
+            if (std::fabs(den) <= 1e-14 * norm(s) * norm(BY)) return;  // update undefined: skip
+            for (std::size_t r = 0; r < n; ++r) {
+                const double m = (s[r] - BY[r]) / den;
+                for (std::size_t c = 0; c < n; ++c) B(r, c) += m * sB[c];
+            }
+            return;
+        }
+        // u = (Y - A s) / (s^T s).  For QR, A s = R^T (Q^T s).
+        Vector As;
+        if (form == QuasiNewtonForm::QRN9) {
+            As = matTvec(qr.R, matTvec(qr.Q, s));
+        } else {
+            As = matvec(A, s);
+        }
+        st.multiplications += static_cast<long long>(2 * n * n);
+        Vector u(n);
+        for (std::size_t i = 0; i < n; ++i) u[i] = (Y[i] - As[i]) / ss;
+        if (form == QuasiNewtonForm::QRN9) {
+            qr.rank_one(s, u, st);  // A^T + s u^T
+        } else {
+            for (std::size_t r = 0; r < n; ++r)
+                for (std::size_t c = 0; c < n; ++c) A(r, c) += u[r] * s[c];
+        }
+    }
+
+    Matrix A;          // the Jacobian computed by start(); for N7 the approximation in use
+
+private:
+    std::size_t n;
+    QuasiNewtonForm form;
+    Matrix B;          // N8: the inverse
+    UpdatableQr qr;    // N9: QR of the transpose
+};
+
 }  // namespace detail_nl
 
 // ------------------------------------------------------------------------------------------------
@@ -418,123 +529,28 @@ inline NonlinearResult solve_quasi_newton(const NonlinearSystem& sys, Vector x0,
     if (sys.n == 0 || x0.size() != sys.n || !sys.f)
         throw std::invalid_argument("solve_quasi_newton: inconsistent system / starting point");
     if (opt.derivatives == Derivatives::ReducedFiniteDifference) opt.derivatives = Derivatives::FiniteDifference;
-    const std::size_t n = sys.n;
     NonlinearStats st;
     Evaluator ev(sys, opt, st);
-
-    Matrix A(n, n);    // Jacobian approximation (kept explicitly for N7 only)
-    Matrix B(n, n);    // its inverse (N8)
-    UpdatableQr qr;    // QR of its transpose (N9)
+    QuasiNewtonMatrix M(sys.n, qo.form);
     bool ready = false;
     double last_fn = 0.0;
-
-    // Compute the Jacobian at x and factorise it in the form the method needs.
-    auto initialise = [&](const Vector& x, const Vector& Fx) {
-        for (std::size_t i = 0; i < n; ++i) ev.gradient(i, x, Fx[i], A.row(i));
-        if (qo.form == QuasiNewtonForm::InverseN8) {
-            DenseLu lu;
-            if (!lu.factor(A, st)) return false;
-            for (std::size_t c = 0; c < n; ++c) {
-                Vector col = lu.solve(unit(n, c), st);
-                for (std::size_t r = 0; r < n; ++r) B(r, c) = col[r];
-            }
-        } else if (qo.form == QuasiNewtonForm::QRN9) {
-            qr.factor(transpose(A), st);
-        }
-        return true;
-    };
-
-    // One pass over the equations.
-    auto sweep = [&](Vector& y, const Vector& F0) {
-        const Vector y1 = y;
-        if (qo.form == QuasiNewtonForm::GeneralN7) {
-            // Full Huang sweep with the fixed rows of A, modified (reprojected) directions.
-            Matrix H = Matrix::identity(n);
-            Vector s(n), p(n);
-            for (std::size_t i = 0; i < n; ++i) {
-                const double fi = qo.moving ? ev.f(i, y) : F0[i] + dot(A.row(i), y.data(), n) - dot(A.row(i), y1.data(), n);
-                for (std::size_t r = 0; r < n; ++r) s[r] = dot(H.row(r), A.row(i), n);
-                for (std::size_t r = 0; r < n; ++r) p[r] = dot(H.row(r), s.data(), n);
-                const double d = dot(p.data(), A.row(i), n), pp = dot(p, p);
-                if (!(pp > 0.0) || d == 0.0) return false;
-                for (std::size_t q = 0; q < n; ++q) y[q] -= fi / d * p[q];
-                for (std::size_t r = 0; r < n; ++r)
-                    for (std::size_t c = 0; c < n; ++c) H(r, c) -= p[r] * p[c] / pp;
-                st.multiplications += static_cast<long long>(3 * n * n);
-            }
-            return true;
-        }
-        const bool inv = qo.form == QuasiNewtonForm::InverseN8;
-        const Matrix& P = inv ? B : qr.Q;
-        // Classical (frozen) QR form only: c solves R^T c = F by forward substitution.  The
-        // moving form does this implicitly, because f_i(y_i) contains the earlier corrections.
-        Vector c(n, 0.0);
-        for (std::size_t i = 0; i < n; ++i) {
-            double alpha = qo.moving ? ev.f(i, y) : F0[i];
-            if (!inv) {
-                if (qr.R(i, i) == 0.0) return false;
-                if (!qo.moving) {
-                    for (std::size_t j = 0; j < i; ++j) alpha -= qr.R(j, i) * c[j];
-                    st.multiplications += static_cast<long long>(i);
-                }
-                alpha /= qr.R(i, i);
-                c[i] = alpha;
-            }
-            for (std::size_t q = 0; q < n; ++q) y[q] -= alpha * P(q, i);
-            st.multiplications += static_cast<long long>(n);
-        }
-        return true;
-    };
 
     return drive(
         ev, std::move(x0), opt, keep_iterates,
         [&](Vector& x, const Vector& Fx) {
-            if (!ready) {
-                if (!initialise(x, Fx)) return false;
-                ready = true;
-            }
+            if (!ready && !M.start(ev, x, Fx)) return false;
+            ready = true;
             last_fn = inf_norm(Fx);
             for (int j = 0; j < std::max(1, qo.sweeps); ++j) {
                 Vector F0;
                 if (!qo.moving) F0 = (j == 0) ? Fx : ev.F(x);
-                if (!sweep(x, F0)) return false;
+                if (!M.sweep(ev, x, F0, qo.moving)) return false;
             }
             return true;
         },
         [&](const Vector& xold, const Vector& Fold, const Vector& x, const Vector& Fx) {
-            if (qo.restart_on_increase && inf_norm(Fx) > last_fn) { ready = false; return; }
-            Vector s(n), Y(n);
-            for (std::size_t i = 0; i < n; ++i) { s[i] = x[i] - xold[i]; Y[i] = Fx[i] - Fold[i]; }
-            const double ss = dot(s, s);
-            if (!(ss > 0.0)) return;
-            if (qo.form == QuasiNewtonForm::InverseN8) {
-                // Sherman-Morrison: B <- B + (s - B Y) (s^T B) / (s^T B Y)
-                Vector BY = matvec(B, Y), sB = matTvec(B, s);
-                const double den = dot(s, BY);
-                st.multiplications += static_cast<long long>(3 * n * n + n);
-                if (std::fabs(den) <= 1e-14 * norm(s) * norm(BY)) return;  // update undefined: skip
-                for (std::size_t r = 0; r < n; ++r) {
-                    const double m = (s[r] - BY[r]) / den;
-                    for (std::size_t c = 0; c < n; ++c) B(r, c) += m * sB[c];
-                }
-                return;
-            }
-            // u = (Y - A s) / (s^T s).  For QR, A s = R^T (Q^T s).
-            Vector As;
-            if (qo.form == QuasiNewtonForm::QRN9) {
-                As = matTvec(qr.R, matTvec(qr.Q, s));
-            } else {
-                As = matvec(A, s);
-            }
-            st.multiplications += static_cast<long long>(2 * n * n);
-            Vector u(n);
-            for (std::size_t i = 0; i < n; ++i) u[i] = (Y[i] - As[i]) / ss;
-            if (qo.form == QuasiNewtonForm::QRN9) {
-                qr.rank_one(s, u, st);  // A^T + s u^T
-            } else {
-                for (std::size_t r = 0; r < n; ++r)
-                    for (std::size_t c = 0; c < n; ++c) A(r, c) += u[r] * s[c];
-            }
+            if (qo.restart_on_increase && inf_norm(Fx) > last_fn) ready = false;
+            else M.update(xold, Fold, x, Fx, st);
         });
 }
 

@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absla/diophantine.hpp"
 #include "absla/incremental.hpp"
@@ -48,8 +50,9 @@ struct absp_integers {
 
 namespace {
 
-// The arguments shared by absp_dsolve, absp_dminnorm and absp_dlstsq have the same positions.
-void check_system(Int m, Int n, Int nrhs, const double* A, Int lda, const double* B, Int ldb, double dep_tol) {
+// The arguments shared by absp_?solve, absp_?minnorm and absp_?lstsq have the same positions.
+template <class T>
+void check_system(Int m, Int n, Int nrhs, const T* A, Int lda, const T* B, Int ldb, double dep_tol) {
     require(m >= 0, 1, "m must be >= 0");
     require(n >= 0, 2, "n must be >= 0");
     require(nrhs >= 0, 3, "nrhs must be >= 0");
@@ -67,22 +70,74 @@ absla::Matrix to_rows(Int m, Int n, const double* A, Int lda) {
     return R;
 }
 
-// ---- constraints A x = b, C x <= d, shared by absp_dqp and absp_dfeasible ----------------------------
+template <class R> const std::complex<R>* pairs(const R* A) { return reinterpret_cast<const std::complex<R>*>(A); }
+template <class R> std::complex<R>* pairs(R* A) { return reinterpret_cast<std::complex<R>*>(A); }
 
-// `first` is the position of A in the argument list; b, C, ldc, d, tol, dep_tol, max_iter follow in this order.
-void check_constraints(Int n, Int m, Int k, const double* A, Int lda, const double* b, const double* C, Int ldc,
-                       const double* d, double tol, double dep_tol, int first) {
-    require(n >= 0, 1, "n must be >= 0");
-    require(m >= 0, 2, "m must be >= 0");
-    require(k >= 0, 3, "k must be >= 0");
-    check_ld(lda, m, first + 1, "lda must be >= max(1,m)");
-    check_ld(ldc, k, first + 4, "ldc must be >= max(1,k)");
-    check_input(A, m, n, lda, first, "A is NULL or contains NaN or infinity");
-    check_input(b, m, 1, m, first + 2, "b is NULL or contains NaN or infinity");
-    check_input(C, k, n, ldc, first + 3, "C is NULL or contains NaN or infinity");
-    check_input(d, k, 1, k, first + 5, "d is NULL or contains NaN or infinity");
-    require(!std::isnan(tol), first + 6, "tol is NaN");
-    require(!std::isnan(dep_tol), first + 7, "dep_tol is NaN");
+template <class T>
+int solve(Int m, Int n, Int nrhs, const T* A, Int lda, const T* B,
+                Int ldb, double dep_tol, double res_tol, T* X, Int ldx, Int* rank) {
+    return guarded([&] {
+        check_system(m, n, nrhs, A, lda, B, ldb, dep_tol);
+        require(!std::isnan(res_tol), 9, "res_tol is NaN");
+        check_output(X, n, nrhs, 10, "X is NULL");
+        check_ld(ldx, n, 11, "ldx must be >= max(1,n)");
+        const abspack::LxOf<T> f =
+            abspack::implicit_lx(m, n, nrhs, A, lda, B, ldb, abspack::default_lx_tol<T>(dep_tol, m, n));
+        f.solution(X, ldx);
+        if (rank) *rank = f.rank;
+        return abspack::compatible(f.dependent_rows, n, nrhs, A, lda, B, ldb, X, ldx,
+                                   abspack::default_res_tol<T>(res_tol)) ? ABSP_OK : ABSP_INCOMPATIBLE;
+    });
+}
+
+template <class T>
+int minnorm(Int m, Int n, Int nrhs, const T* A, Int lda, const T* B,
+                  Int ldb, double dep_tol, double res_tol, T* X, Int ldx, Int* rank) {
+    return guarded([&] {
+        check_system(m, n, nrhs, A, lda, B, ldb, dep_tol);
+        require(!std::isnan(res_tol), 9, "res_tol is NaN");
+        check_output(X, n, nrhs, 10, "X is NULL");
+        check_ld(ldx, n, 11, "ldx must be >= max(1,n)");
+        const std::vector<T> At = abspack::transposed(m, n, A, lda);
+        const abspack::HuangOf<T> f = abspack::huang_factor(n, m, At.data(), std::max<Int>(1, n),
+                                                       abspack::default_huang_tol<T>(dep_tol));
+        abspack::huang_min_norm(f, nrhs, B, ldb, X, ldx);
+        if (rank) *rank = f.rank;
+        return abspack::compatible(f.dependent, n, nrhs, A, lda, B, ldb, X, ldx,
+                                   abspack::default_res_tol<T>(res_tol)) ? ABSP_OK : ABSP_INCOMPATIBLE;
+    });
+}
+
+template <class T>
+int lstsq(Int m, Int n, Int nrhs, const T* A, Int lda, const T* B,
+                Int ldb, double dep_tol, T* X, Int ldx, Int* rank) {
+    return guarded([&] {
+        check_system(m, n, nrhs, A, lda, B, ldb, dep_tol);
+        check_output(X, n, nrhs, 9, "X is NULL");
+        check_ld(ldx, n, 10, "ldx must be >= max(1,n)");
+        const Int r = abspack::least_squares(m, n, nrhs, A, lda, B, ldb,
+                                             abspack::default_huang_tol<T>(dep_tol), X, ldx);
+        if (rank) *rank = r;
+        return ABSP_OK;
+    });
+}
+
+template <class T>
+int nullspace(Int m, Int n, const T* A, Int lda, double dep_tol, T* Z,
+                    Int ldz, Int* rank) {
+    return guarded([&] {
+        require(m >= 0, 1, "m must be >= 0");
+        require(n >= 0, 2, "n must be >= 0");
+        check_ld(lda, m, 4, "lda must be >= max(1,m)");
+        check_input(A, m, n, lda, 3, "A is NULL or contains NaN or infinity");
+        require(!std::isnan(dep_tol), 5, "dep_tol is NaN");
+        if (Z) check_ld(ldz, n, 7, "ldz must be >= max(1,n)");
+        const abspack::LxOf<T> f =
+            abspack::implicit_lx(m, n, 0, A, lda, nullptr, 1, abspack::default_lx_tol<T>(dep_tol, m, n));
+        if (Z) f.null_space(Z, ldz);
+        if (rank) *rank = f.rank;
+        return ABSP_OK;
+    });
 }
 
 // ---- random right-hand side ---------------------------------------------------------------------
@@ -105,6 +160,21 @@ void fill_nan(double* A, Int m, Int n, Int ld) {
     for (Int j = 0; j < n; ++j)
         for (Int i = 0; i < m; ++i) A[i + j * ld] = std::numeric_limits<double>::quiet_NaN();
 }
+// The factors A = L Q^T of absla/normal_equations.hpp, computed by the blocked kernel.  A stored by rows is A^T
+// stored by columns, which is what the kernel wants.
+absla::HuangFactors blocked_huang_factors(const absla::Matrix& A, double dep_tol) {
+    const Int m = Int(A.rows), n = Int(A.cols);
+    const abspack::Huang f = abspack::huang_factor(n, m, A.data.data(), n, absla::resolve_tol(dep_tol, A.rows, A.cols));
+    absla::HuangFactors out;
+    out.m = A.rows, out.n = A.cols;
+    out.rows.assign(f.columns.begin(), f.columns.end());
+    for (Int t = 0; t < f.rank; ++t) out.Q.emplace_back(f.Q.data() + t * n, f.Q.data() + (t + 1) * n);
+    out.L.resize(A.rows);
+    for (Int i = 0; i < m; ++i) out.L[i].assign(f.R.data() + i * f.ldr, f.R.data() + i * f.ldr + f.rank);
+    for (std::size_t i = 0; i < A.rows; ++i) out.row_norm.push_back(absla::norm(A.row(i), A.cols));
+    return out;
+}
+
 void to_columns(const absla::Matrix& R, double* A, Int ld) {
     if (A == nullptr) return;
     for (std::size_t i = 0; i < R.rows; ++i)
@@ -168,6 +238,7 @@ const char* absp_status_string(int status) {
         case ABSP_NO_INTEGER_SOLUTION: return "the equations have no integer solution";
         case ABSP_TOO_LARGE: return "a result does not fit in 64 bits";
         case ABSP_STOPPED: return "a function supplied by the caller asked to stop";
+        case ABSP_UNBOUNDED: return "the objective has no minimum";
         case ABSP_NO_MEMORY: return "not enough memory";
         case ABSP_INTERNAL: return "internal error";
         default: return status < 0 && status > ABSP_NO_MEMORY ? "invalid argument" : "unknown status";
@@ -176,50 +247,74 @@ const char* absp_status_string(int status) {
 
 const char* absp_last_error(void) { return last_error().c_str(); }
 
+// The four problems of linear algebra, for the four types of number.  Complex numbers cross the interface as pairs (real,
+// imaginary); std::complex is stored in the same way, by the C++ standard.
+int absp_ssolve(absp_int m, absp_int n, absp_int nrhs, const float* A, absp_int lda, const float* B,
+                absp_int ldb, double dep_tol, double res_tol, float* X, absp_int ldx, absp_int* rank) {
+    return solve(m, n, nrhs, A, lda, B, ldb, dep_tol, res_tol, X, ldx, rank);
+}
 int absp_dsolve(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
                 absp_int ldb, double dep_tol, double res_tol, double* X, absp_int ldx, absp_int* rank) {
-    return guarded([&] {
-        check_system(m, n, nrhs, A, lda, B, ldb, dep_tol);
-        require(!std::isnan(res_tol), 9, "res_tol is NaN");
-        check_output(X, n, nrhs, 10, "X is NULL");
-        check_ld(ldx, n, 11, "ldx must be >= max(1,n)");
-        const abspack::Lx f =
-            abspack::implicit_lx(m, n, nrhs, A, lda, B, ldb, abspack::default_dep_tol(dep_tol));
-        f.solution(X, ldx);
-        if (rank) *rank = f.rank;
-        return abspack::compatible(f.dependent_rows, n, nrhs, A, lda, B, ldb, X, ldx,
-                                   abspack::default_res_tol(res_tol)) ? ABSP_OK : ABSP_INCOMPATIBLE;
-    });
+    return solve(m, n, nrhs, A, lda, B, ldb, dep_tol, res_tol, X, ldx, rank);
+}
+int absp_csolve(absp_int m, absp_int n, absp_int nrhs, const float* A, absp_int lda, const float* B,
+                absp_int ldb, double dep_tol, double res_tol, float* X, absp_int ldx, absp_int* rank) {
+    return solve(m, n, nrhs, pairs(A), lda, pairs(B), ldb, dep_tol, res_tol, pairs(X), ldx, rank);
+}
+int absp_zsolve(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
+                absp_int ldb, double dep_tol, double res_tol, double* X, absp_int ldx, absp_int* rank) {
+    return solve(m, n, nrhs, pairs(A), lda, pairs(B), ldb, dep_tol, res_tol, pairs(X), ldx, rank);
 }
 
+int absp_sminnorm(absp_int m, absp_int n, absp_int nrhs, const float* A, absp_int lda, const float* B,
+                  absp_int ldb, double dep_tol, double res_tol, float* X, absp_int ldx, absp_int* rank) {
+    return minnorm(m, n, nrhs, A, lda, B, ldb, dep_tol, res_tol, X, ldx, rank);
+}
 int absp_dminnorm(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
                   absp_int ldb, double dep_tol, double res_tol, double* X, absp_int ldx, absp_int* rank) {
-    return guarded([&] {
-        check_system(m, n, nrhs, A, lda, B, ldb, dep_tol);
-        require(!std::isnan(res_tol), 9, "res_tol is NaN");
-        check_output(X, n, nrhs, 10, "X is NULL");
-        check_ld(ldx, n, 11, "ldx must be >= max(1,n)");
-        const Array At = abspack::transposed(m, n, A, lda);
-        const abspack::Huang f = abspack::huang_factor(n, m, At.data(), std::max<Int>(1, n),
-                                                       abspack::default_dep_tol(dep_tol));
-        abspack::huang_min_norm(f, nrhs, B, ldb, X, ldx);
-        if (rank) *rank = f.rank;
-        return abspack::compatible(f.dependent, n, nrhs, A, lda, B, ldb, X, ldx,
-                                   abspack::default_res_tol(res_tol)) ? ABSP_OK : ABSP_INCOMPATIBLE;
-    });
+    return minnorm(m, n, nrhs, A, lda, B, ldb, dep_tol, res_tol, X, ldx, rank);
+}
+int absp_cminnorm(absp_int m, absp_int n, absp_int nrhs, const float* A, absp_int lda, const float* B,
+                  absp_int ldb, double dep_tol, double res_tol, float* X, absp_int ldx, absp_int* rank) {
+    return minnorm(m, n, nrhs, pairs(A), lda, pairs(B), ldb, dep_tol, res_tol, pairs(X), ldx, rank);
+}
+int absp_zminnorm(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
+                  absp_int ldb, double dep_tol, double res_tol, double* X, absp_int ldx, absp_int* rank) {
+    return minnorm(m, n, nrhs, pairs(A), lda, pairs(B), ldb, dep_tol, res_tol, pairs(X), ldx, rank);
 }
 
+int absp_slstsq(absp_int m, absp_int n, absp_int nrhs, const float* A, absp_int lda, const float* B,
+                absp_int ldb, double dep_tol, float* X, absp_int ldx, absp_int* rank) {
+    return lstsq(m, n, nrhs, A, lda, B, ldb, dep_tol, X, ldx, rank);
+}
 int absp_dlstsq(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
                 absp_int ldb, double dep_tol, double* X, absp_int ldx, absp_int* rank) {
-    return guarded([&] {
-        check_system(m, n, nrhs, A, lda, B, ldb, dep_tol);
-        check_output(X, n, nrhs, 9, "X is NULL");
-        check_ld(ldx, n, 10, "ldx must be >= max(1,n)");
-        const Int r = abspack::least_squares(m, n, nrhs, A, lda, B, ldb,
-                                             abspack::default_dep_tol(dep_tol), X, ldx);
-        if (rank) *rank = r;
-        return ABSP_OK;
-    });
+    return lstsq(m, n, nrhs, A, lda, B, ldb, dep_tol, X, ldx, rank);
+}
+int absp_clstsq(absp_int m, absp_int n, absp_int nrhs, const float* A, absp_int lda, const float* B,
+                absp_int ldb, double dep_tol, float* X, absp_int ldx, absp_int* rank) {
+    return lstsq(m, n, nrhs, pairs(A), lda, pairs(B), ldb, dep_tol, pairs(X), ldx, rank);
+}
+int absp_zlstsq(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
+                absp_int ldb, double dep_tol, double* X, absp_int ldx, absp_int* rank) {
+    return lstsq(m, n, nrhs, pairs(A), lda, pairs(B), ldb, dep_tol, pairs(X), ldx, rank);
+}
+
+int absp_snullspace(absp_int m, absp_int n, const float* A, absp_int lda, double dep_tol, float* Z,
+                    absp_int ldz, absp_int* rank) {
+    return nullspace(m, n, A, lda, dep_tol, Z, ldz, rank);
+}
+int absp_dnullspace(absp_int m, absp_int n, const double* A, absp_int lda, double dep_tol, double* Z,
+                    absp_int ldz, absp_int* rank) {
+    return nullspace(m, n, A, lda, dep_tol, Z, ldz, rank);
+}
+int absp_cnullspace(absp_int m, absp_int n, const float* A, absp_int lda, double dep_tol, float* Z,
+                    absp_int ldz, absp_int* rank) {
+    return nullspace(m, n, pairs(A), lda, dep_tol, pairs(Z), ldz, rank);
+}
+int absp_znullspace(absp_int m, absp_int n, const double* A, absp_int lda, double dep_tol, double* Z,
+                    absp_int ldz, absp_int* rank) {
+    return nullspace(m, n, pairs(A), lda, dep_tol, pairs(Z), ldz, rank);
 }
 
 int absp_dlstsq_refined(absp_int m, absp_int n, absp_int nrhs, const double* A, absp_int lda, const double* B,
@@ -230,7 +325,7 @@ int absp_dlstsq_refined(absp_int m, absp_int n, absp_int nrhs, const double* A, 
         check_ld(ldx, n, 10, "ldx must be >= max(1,n)");
         const abspack::Refined f = abspack::least_squares_refined(m, n, nrhs, A, lda, B, ldb, dep_tol, X, ldx);
         if (f.rank < std::min(m, n)) {                 // not of full rank: the ordinary solution
-            const Int r = abspack::least_squares(m, n, nrhs, A, lda, B, ldb, abspack::default_dep_tol(dep_tol), X, ldx);
+            const Int r = abspack::least_squares(m, n, nrhs, A, lda, B, ldb, abspack::default_huang_tol(dep_tol), X, ldx);
             if (rank) *rank = r;
             if (change) std::fill_n(change, nrhs, std::numeric_limits<double>::quiet_NaN());
             throw Problem{ABSP_NOT_CONVERGED, "A has not full rank: X is the solution of absp_dlstsq, not refined"};
@@ -239,23 +334,6 @@ int absp_dlstsq_refined(absp_int m, absp_int n, absp_int nrhs, const double* A, 
         if (change) std::copy(f.change.begin(), f.change.end(), change);
         for (char ok : f.converged)
             if (!ok) throw Problem{ABSP_NOT_CONVERGED, "the refinement did not converge: A is too ill conditioned"};
-        return ABSP_OK;
-    });
-}
-
-int absp_dnullspace(absp_int m, absp_int n, const double* A, absp_int lda, double dep_tol, double* Z,
-                    absp_int ldz, absp_int* rank) {
-    return guarded([&] {
-        require(m >= 0, 1, "m must be >= 0");
-        require(n >= 0, 2, "n must be >= 0");
-        check_ld(lda, m, 4, "lda must be >= max(1,m)");
-        check_input(A, m, n, lda, 3, "A is NULL or contains NaN or infinity");
-        require(!std::isnan(dep_tol), 5, "dep_tol is NaN");
-        if (Z) check_ld(ldz, n, 7, "ldz must be >= max(1,n)");
-        const abspack::Lx f =
-            abspack::implicit_lx(m, n, 0, A, lda, nullptr, 1, abspack::default_dep_tol(dep_tol));
-        if (Z) f.null_space(Z, ldz);
-        if (rank) *rank = f.rank;
         return ABSP_OK;
     });
 }
@@ -283,7 +361,7 @@ int absp_dkkt(absp_int n, absp_int k, const double* G, absp_int ldg, const doubl
         const Int ld = std::max<Int>(1, n), ldk = std::max<Int>(1, k);
 
         const abspack::Lx f =
-            abspack::implicit_lx(k, n, 1, C, ldc, c, ldk, abspack::default_dep_tol(dep_tol));
+            abspack::implicit_lx(k, n, 1, C, ldc, c, ldk, abspack::default_lx_tol(dep_tol, k, n));
         f.solution(p, ld);
         if (rank) *rank = f.rank;
         if (lambda) std::fill(lambda, lambda + k, 0.0);
@@ -306,7 +384,7 @@ int absp_dkkt(absp_int n, absp_int k, const double* G, absp_int ldg, const doubl
             const absla::Vector noise = f.rank ? absla::detail::reduced_matrix_noise(to_rows(n, n, G, ldg), columns)
                                                : absla::Vector(static_cast<std::size_t>(nz), 0.0);
             const abspack::Lx reduced = abspack::implicit_lx(nz, nz, 1, M.data(), nz, rhs.data(), nz,
-                                                             abspack::default_dep_tol(dep_tol), noise.data());
+                                                             abspack::default_lx_tol(dep_tol, nz, nz), noise.data());
             if (reduced.rank < nz) return int(ABSP_SINGULAR);
             reduced.solution(q.data(), nz);
             gemm(false, n, 1, nz, 1.0, Z.data(), n, q.data(), nz, 1.0, p, ld);
@@ -350,16 +428,23 @@ int absp_dlp(absp_int m, absp_int n, const double* A, absp_int lda, const double
         absla::LpOptions opt;
         if (tol > 0) opt.tol = tol;
         if (max_iter > 0) opt.max_iter = int(std::min<Int>(max_iter, 1000000));
+        opt.factorize = blocked_huang_factors;
         const absla::LpResult r = absla::solve_lp(lp, opt);
 
         const double nan = std::numeric_limits<double>::quiet_NaN();
-        const bool found = !r.x.empty();               // false only if the very first point overflowed
-        for (Int j = 0; j < n; ++j) x[j] = found ? r.x[j] : nan;
+        const bool found = !r.x.empty();               // false if infeasible, or if the very first point overflowed
+        const bool unbounded = r.status == absla::LpStatus::Unbounded;
+        for (Int j = 0; j < n; ++j) x[j] = unbounded ? r.ray[j] : found ? r.x[j] : nan;
         if (y)
-            for (Int i = 0; i < m; ++i) y[i] = found ? r.y[i] : nan;
-        if (objective) *objective = found ? r.objective : nan;
+            for (Int i = 0; i < m; ++i) y[i] = r.y.empty() ? nan : r.y[i];
+        if (objective) *objective = found || r.status == absla::LpStatus::Infeasible ? r.objective : nan;
         if (iterations) *iterations = r.iterations;
-        return r.status == absla::LpStatus::Optimal ? ABSP_OK : ABSP_NOT_CONVERGED;
+        switch (r.status) {
+            case absla::LpStatus::Optimal: return int(ABSP_OK);
+            case absla::LpStatus::Infeasible: return int(ABSP_INCOMPATIBLE);
+            case absla::LpStatus::Unbounded: return int(ABSP_UNBOUNDED);
+            default: return int(ABSP_NOT_CONVERGED);
+        }
     });
 }
 
@@ -370,22 +455,15 @@ int absp_dqp(absp_int n, absp_int m, absp_int k, const double* G, absp_int ldg, 
              absp_int lda, const double* b, const double* C, absp_int ldc, const double* d, double tol,
              double dep_tol, absp_int max_iter, double* x, double* y, double* z, absp_int* iterations) {
     return guarded([&] {
-        check_constraints(n, m, k, A, lda, b, C, ldc, d, tol, dep_tol, 7);
+        check_constraints(n, m, k, A, lda, b, C, ldc, d, 7);
+        require(!std::isnan(tol), 13, "tol is NaN");
+        require(!std::isnan(dep_tol), 14, "dep_tol is NaN");
         check_ld(ldg, n, 5, "ldg must be >= max(1,n)");
         check_input(G, n, n, ldg, 4, "G is NULL or contains NaN or infinity");
         check_input(g, n, 1, n, 6, "g is NULL or contains NaN or infinity");
         check_output(x, n, 1, 16, "x is NULL");
 
-        absla::LinearConstraints rows;
-        rows.A = absla::Matrix(static_cast<std::size_t>(m + k), static_cast<std::size_t>(n));
-        rows.b.resize(static_cast<std::size_t>(m + k));
-        rows.equalities = static_cast<std::size_t>(m);
-        for (Int j = 0; j < n; ++j) {
-            for (Int i = 0; i < m; ++i) rows.A(i, j) = A[i + j * lda];
-            for (Int i = 0; i < k; ++i) rows.A(m + i, j) = -C[i + j * ldc];
-        }
-        for (Int i = 0; i < m; ++i) rows.b[i] = b[i];
-        for (Int i = 0; i < k; ++i) rows.b[m + i] = -d[i];
+        const absla::LinearConstraints rows = constraint_rows(n, m, k, A, lda, b, C, ldc, d);
         absla::Vector h(static_cast<std::size_t>(n));
         for (Int j = 0; j < n; ++j) h[j] = -g[j];
         absla::QpOptions opt;
@@ -419,7 +497,9 @@ int absp_dfeasible(absp_int n, absp_int m, absp_int k, const double* A, absp_int
                    const double* C, absp_int ldc, const double* d, double tol, double dep_tol, absp_int max_iter,
                    double* x, double* y, double* z, double* violation) {
     return guarded([&] {
-        check_constraints(n, m, k, A, lda, b, C, ldc, d, tol, dep_tol, 4);
+        check_constraints(n, m, k, A, lda, b, C, ldc, d, 4);
+        require(!std::isnan(tol), 10, "tol is NaN");
+        require(!std::isnan(dep_tol), 11, "dep_tol is NaN");
         check_output(x, n, 1, 13, "x is NULL");
         absla::InequalityOptions opt;
         if (tol > 0) opt.tol = tol;
@@ -582,10 +662,10 @@ int absp_dstream_nullspace(const absp_dstream* stream, double* Z, absp_int ldz) 
                 for (Int i = 0; i < n; ++i) Z[i + j * ldz] = B(i, j);
         } else {                                       // the orthonormal vectors span the same rows
             const auto& Q = stream->min_norm->row_space_basis();
-            const Int r = Int(Q.size()), ldr = std::max<Int>(1, r);
+            const Int r = Int(Q.rows), ldr = std::max<Int>(1, r);
             Array R(static_cast<std::size_t>(r * n));
             for (Int i = 0; i < r; ++i)
-                for (Int j = 0; j < n; ++j) R[i + j * r] = Q[i][j];
+                for (Int j = 0; j < n; ++j) R[i + j * r] = Q(i, j);
             abspack::implicit_lx(r, n, 0, R.data(), ldr, nullptr, 1, 0.0).null_space(Z, ldz);
         }
         return ABSP_OK;

@@ -26,7 +26,8 @@ All the solutions of \verb{A x = b} are \code{absp_solve(A, b)$x + Z \%*\% t}, f
 orthogonal: it contains an identity matrix in the rows of the unknowns that can be chosen freely.
 }
 \details{
-\code{absp_rank()} gives the numerical rank, as found by the implicit LX algorithm.
+\code{absp_rank()} gives the numerical rank, as found by the implicit LX algorithm. For a complex matrix nothing is
+conjugated in \verb{A Z = 0}.
 }
 \examples{
 A <- rbind(c(1, 1, 1), c(1, -1, 0), c(2, 0, 1))

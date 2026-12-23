@@ -124,6 +124,29 @@
 // change.  As lambda grows the steps tend to alpha_i ~ (dF/dx_i)/(2 lambda D_i^2), a short scaled
 // steepest-descent step, so F decreases for lambda large enough.  A sweep that does not
 // decrease F is thrown away and repeated with a larger lambda.
+//
+// ================================================================================================
+// THE NEGLECTED TERM S (NonlinearLsOptions::second_order)
+// ================================================================================================
+// When F(x*) is large the slow linear rate comes from S = sum f_i Hess f_i, which all the variants above
+// neglect.  A symmetric matrix B that approximates S can be learnt from the columns of J at two sweeps, as in the
+// structured quasi-Newton methods (Dennis, Gay and Welsch 1981, code NL2SOL; reviewed by Luksan and Spedicato 2000):
+//        e_k^T B d_k = (a_k(new point) - a_k(old point))^T f ,      d_k = the distance of the two points of column k.
+// For Frozen all the d_k are equal and this is the classical condition B s = (J_+ - J)^T f_+.  For Predicted each column
+// has its own points, so there is one condition for each row; that form is ours.
+// Inside the sweep B enters in three places, and the ABS structure does not change:
+//   * the p_i are conjugate with respect to V^T V + B:   c = (v_j^T v + p_j^T B p) / d_j ,   d_j = v_j^T v_j + p_j^T B p_j ;
+//   * the slope along p_i takes into account that column k was computed at y_k and not at y_i:
+//         p_i^T J(y_i)^T f(y_i)  ~  v_i^T f + sum_k p_i[k] e_k^T B (y_i - y_k) ;
+//   * if some d_j is not safely positive the sweep is made without B.
+// Local theory: with B = S both Frozen and Predicted have local matrix 0, that is, the linear rate disappears.
+// B is used only while it predicts the change of F better than the model without it (as in NL2SOL): with a
+// small residual the plain method is already fast, and a poor B would do harm.
+//
+// THE ORDER OF THE VARIABLES.  The first column uses the old point and the last one the newest, so the order changes the
+// local rate.  We looked for a rule that finds a good order (columns of J or rows of S by size, random): the gains are small, change
+// sign with the variant, and became losses on the published problems, so there is no option for it: whoever knows a better order can permute the variables
+// (docs/NONLINEAR_LEAST_SQUARES.md, benchmark_nonlinear_ls part 7).  With second_order the question loses its interest.
 // ================================================================================================
 #pragma once
 #include <algorithm>
@@ -192,6 +215,7 @@ inline const char* to_string(LsStop s) {
 struct NonlinearLsOptions {
     LsSweep sweep = LsSweep::Predicted;   // the cheapest ABS variant
     LsGlobalization globalization = LsGlobalization::Damped;
+    bool second_order = false;  // learn the term S (Frozen and Predicted with a jvp only); see the header
     bool reproject = true;      // second Gram-Schmidt pass (same x in exact arithmetic)
     // Column i is skipped in this sweep when ||v_i|| <= dep_tol ||a_i|| (numerically dependent).
     double dep_tol = 1e-12;
@@ -212,6 +236,7 @@ struct NonlinearLsStats {
     long long jvps = 0;             // directional derivatives of the whole vector f
     long long multiplications = 0;  // estimated multiplications of the linear algebra
     long long dependent_columns = 0;
+    int corrected = 0;              // sweeps made with the approximation B of S
     double seconds = 0.0;
 };
 
@@ -276,6 +301,51 @@ struct SweepOutcome {
     double max_cosine = 0.0; // max_i |v_i^T f(y_i)| / (||v_i|| ||f(y_i)||), without the extra rows
     std::size_t used = 0;    // directions actually used
     Vector D;                // column scaling after this sweep
+    bool corrected = false;  // B was used
+    double F_plain = 0.0, F_corrected = 0.0;   // F at the end of the sweep, as predicted without and with B
+};
+
+// The approximation B of S = sum f_i Hess f_i, and what is needed to learn it.
+struct SecondOrder {
+    bool active = false;             // use B in the next sweep
+    bool learnt = false;             // Frozen: the columns of the present point have already been used
+    Matrix B;
+    std::vector<Vector> column, point;   // k-th: column k of J and the point y_k where it was computed, last accepted sweep
+    std::vector<Vector> new_column, new_point;                // the same for the sweep in progress
+
+    // One condition for each row:  e_k^T B d_k = (new column - old column)^T f.  Rows corrected as in Broyden's method, then
+    // the matrix is made symmetric; twice, because the second operation spoils the first.
+    void learn(const Vector& f) {
+        const std::size_t n = new_column.size(), m = f.size();
+        if (B.rows != n) B = Matrix(n, n);
+        if (column.size() == n) {
+            Vector y(n), size(n);
+            std::vector<Vector> d(n, Vector(n));
+            double sy = 0, sBs = 0;
+            for (std::size_t k = 0; k < n; ++k) {
+                for (std::size_t r = 0; r < m; ++r) y[k] += (new_column[k][r] - column[k][r]) * f[r];
+                for (std::size_t j = 0; j < n; ++j) d[k][j] = new_point[k][j] - point[k][j];
+                size[k] = dot(d[k], d[k]);
+                sy += d[k][k] * y[k];
+                sBs += d[k][k] * dot(B.row(k), d[k].data(), n);
+            }
+            // Sizing: S shrinks with f, and an old B may be too large.
+            const double t = sBs != 0 ? std::min(std::fabs(sy / sBs), 1.0) : 1.0;
+            for (double& v : B.data) v *= t;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (std::size_t k = 0; k < n; ++k) {
+                    if (!(size[k] > 0)) continue;
+                    const double c = (y[k] - dot(B.row(k), d[k].data(), n)) / size[k];
+                    for (std::size_t j = 0; j < n; ++j) B(k, j) += c * d[k][j];
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                    for (std::size_t j = 0; j < i; ++j) B(i, j) = B(j, i) = 0.5 * (B(i, j) + B(j, i));
+            }
+            for (double v : B.data) if (!std::isfinite(v)) { B = Matrix(n, n); break; }
+        }
+        column = new_column;
+        point = new_point;
+    }
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -287,7 +357,7 @@ struct SweepOutcome {
 // ------------------------------------------------------------------------------------------------
 inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Vector& x,
                           const Vector& fx, double lambda, const Vector& D,
-                          std::vector<Vector>& cache) {
+                          std::vector<Vector>& cache, SecondOrder* second = nullptr) {
     const std::size_t m = ev.prob.m, n = ev.prob.n;
     const std::size_t M = lambda > 0.0 ? m + n : m;   // length of the (possibly extended) columns
     const double sl = std::sqrt(lambda);
@@ -313,26 +383,6 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
     std::vector<Vector> acol(full ? n : 0);   // Full only: every column of J(y_i), extended
     Vector a, v(M), p(n), e(n, 0.0);
 
-    // Evaluates column k of J at the current point and extends it with the damping row
-    // sqrt(lambda) D_k e_k.  `first` marks the first time the column is seen in this sweep: only
-    // then may D_k change, so that the extended problem stays the same during the sweep.
-    auto column = [&](std::size_t k, bool first, Vector& c) {
-        if (frozen && k < cache.size()) {
-            c = cache[k];
-        } else {
-            e[k] = 1.0;
-            ev.jvp(y, e, out.fy, c);     // Frozen: k grows from 0, but the point must be x
-            e[k] = 0.0;
-            if (frozen) cache.push_back(c);
-        }
-        if (first) {
-            const double cn = norm(c.data(), m);
-            if (std::isfinite(cn)) out.D[k] = std::max(out.D[k], cn);
-        }
-        c.resize(M, 0.0);
-        for (std::size_t i = m; i < M; ++i) c[i] = 0.0;
-        if (M > m) c[m + k] = sl * (out.D[k] > 0.0 ? out.D[k] : 1.0);
-    };
     // For Frozen every column belongs to x: evaluate them all before y starts moving.
     if (frozen && cache.empty()) {
         for (std::size_t k = 0; k < n; ++k) {
@@ -343,6 +393,39 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
             cache.push_back(std::move(c));
         }
     }
+    if (frozen && second && !second->learnt) {       // here the condition on B is known before the step
+        second->new_column = cache;
+        second->new_point.assign(n, x);
+        second->learn(fx);
+        second->learnt = true;
+    }
+    // Second-order term: Bp[j] = B p_j, By = B (y - x), Byk[k] = its k-th entry when column k was computed.
+    const bool correct = second && second->active;
+    out.corrected = correct;
+    std::vector<Vector> Bp;
+    Vector bp(correct ? n : 0), By(correct ? n : 0), Byk(correct ? n : 0);
+    if (second) second->new_column.assign(n, {}), second->new_point.assign(n, {});
+    // Evaluates column k of J at the current point and extends it with the damping row
+    // sqrt(lambda) D_k e_k.  `first` marks the first time the column is seen in this sweep: only
+    // then may D_k change, so that the extended problem stays the same during the sweep.
+    auto column = [&](std::size_t k, bool first, Vector& c) {
+        if (frozen) {
+            c = cache[k];                // computed at x, before the first step
+        } else {
+            e[k] = 1.0;
+            ev.jvp(y, e, out.fy, c);
+            e[k] = 0.0;
+        }
+        if (second) second->new_column[k] = c, second->new_point[k] = frozen ? x : y;
+        if (correct) Byk[k] = frozen ? 0.0 : By[k];
+        if (first) {
+            const double cn = norm(c.data(), m);
+            if (std::isfinite(cn)) out.D[k] = std::max(out.D[k], cn);
+        }
+        c.resize(M, 0.0);
+        for (std::size_t i = m; i < M; ++i) c[i] = 0.0;
+        if (M > m) c[m + k] = sl * (out.D[k] > 0.0 ? out.D[k] : 1.0);
+    };
     // v <- J(y) p extended with sqrt(lambda) D p.
     auto refresh = [&]() {
         ev.jvp(y, p, out.fy, v);
@@ -372,11 +455,13 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
             const int passes = opt.reproject ? 2 : 1;
             for (int pass = 0; pass < passes; ++pass)
                 for (std::size_t j = 0; j < V.size(); ++j) {
-                    const double c = dot(V[j], v) / vv[j];
+                    double c = dot(V[j], v);
+                    if (correct) c += dot(Bp[j], p);
+                    c /= vv[j];
                     for (std::size_t r = 0; r < M; ++r) v[r] -= c * V[j][r];
-                    for (std::size_t r = 0; r < i; ++r) p[r] -= c * P[j][r];
+                    for (std::size_t r = 0; r < n; ++r) p[r] -= c * P[j][r];
                 }
-            ev.st.multiplications += static_cast<long long>(passes * V.size() * (2 * M + i));
+            ev.st.multiplications += static_cast<long long>(passes * V.size() * (2 * M + n));
         }
         if (!all_finite(v) || !all_finite(p)) { out.ok = false; return out; }
         // Dependent column: J p_i = 0 to rounding, so p_i gives no information on F; skip it.
@@ -386,22 +471,35 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
         }
         // For i = 0 (more generally when p = e_i) v is already the derivative along p at y_i.
         if (opt.sweep == LsSweep::Refreshed && !V.empty()) refresh();
-        const double d = dot(v, v);
+        double d = dot(v, v);
+        if (correct) {
+            bp = matvec(second->B, p);
+            const double extra = dot(p, bp);
+            if (!(d + extra > 1e-3 * d)) {           // V^T V + B is not safely positive: this sweep without B
+                second->active = false;
+                return sweep(ev, opt, x, fx, lambda, D, cache, second);
+            }
+            d += extra;
+            ev.st.multiplications += static_cast<long long>(n * n + n);
+        }
         if (!std::isfinite(d)) { out.ok = false; return out; }
         if (d == 0.0) { ++ev.st.dependent_columns; continue; }
 
         // ---- the step: v_i^T (fhat(y_i) + v_i t) = 0 ---------------------------------------------
         // Optimality measure: the slope of F along p_i, normalised to a cosine.  The damping rows
         // are left out, because it is F, not the damped function, that must be stationary.
+        double shift = 0.0;                                      // sum_k p[k] e_k^T B (y - y_k)
+        if (correct) for (std::size_t k = 0; k < n; ++k) shift += p[k] * (By[k] - Byk[k]);
         const double fn = norm(rhat.data(), m), vn = norm(v.data(), m);
         if (fn > 0.0 && vn > 0.0)
-            out.max_cosine = std::max(out.max_cosine, std::fabs(dot(v.data(), rhat.data(), m)) / (fn * vn));
-        const double alpha = dot(v, rhat) / d;
+            out.max_cosine = std::max(out.max_cosine, std::fabs(dot(v.data(), rhat.data(), m) + shift) / (fn * vn));
+        const double alpha = (dot(v, rhat) + shift) / d;
         out.decrease += alpha * alpha * d;
         ++out.used;
         ev.st.multiplications += static_cast<long long>(5 * M);
         if (alpha != 0.0) {
-            for (std::size_t j = 0; j <= i; ++j) y[j] -= alpha * p[j];
+            for (std::size_t j = 0; j < n; ++j) y[j] -= alpha * p[j];
+            for (std::size_t j = 0; j < bp.size(); ++j) By[j] -= alpha * bp[j];
             if (!all_finite(y)) { out.ok = false; return out; }
             if (linear) {
                 // f is not looked at again before the end of the sweep: update the prediction.
@@ -429,7 +527,22 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
         } else {
             P.push_back(p);
             V.push_back(v);
+            if (correct) Bp.push_back(bp);
             vv.push_back(d);
+        }
+    }
+    if (second) {
+        // F(x + s) ~ ||f + sum_k s_k a_k(y_k)||^2 + s^T S s - 2 sum_k s_k e_k^T S (y_k - x), to second order in s.
+        out.F_plain = out.F_corrected = dot(rhat.data(), rhat.data(), m);
+        if (second->B.rows == n) {
+            Vector step(n);
+            for (std::size_t k = 0; k < n; ++k) step[k] = y[k] - x[k];
+            out.F_corrected += dot(step, matvec(second->B, step));
+            for (std::size_t k = 0; k < n; ++k) {
+                double t = 0.0;
+                for (std::size_t j = 0; j < n; ++j) t += second->B(k, j) * (second->new_point[k][j] - x[j]);
+                out.F_corrected -= 2 * step[k] * t;
+            }
         }
     }
     if (linear) {
@@ -466,6 +579,10 @@ inline NonlinearLsResult solve_nonlinear_least_squares(const LeastSquaresProblem
     double lambda = damped ? opt.lambda0 : 0.0, nu = 4.0;   // nu: growth factor after a rejection
     Vector D(prob.n, 0.0);
     std::vector<Vector> cache;
+    // The correction needs the columns of J at known points and f at the end of the sweep.
+    const bool learn = opt.second_order && (opt.sweep == LsSweep::Frozen || (opt.sweep == LsSweep::Predicted && prob.jvp));
+    SecondOrder second;
+    bool switched = false;
 
     auto finish = [&](LsStop s) {
         res.stop = s;
@@ -481,8 +598,9 @@ inline NonlinearLsResult solve_nonlinear_least_squares(const LeastSquaresProblem
     if (std::sqrt(F) <= opt.eps_f) return finish(LsStop::Residual);
 
     while (res.stats.sweeps < opt.max_iter) {
-        SweepOutcome s = sweep(ev, opt, x, fx, lambda, D, cache);
+        SweepOutcome s = sweep(ev, opt, x, fx, lambda, D, cache, learn ? &second : nullptr);
         ++res.stats.sweeps;
+        res.stats.corrected += s.corrected;
         const double Fnew = s.ok ? dot(s.fy, s.fy) : std::numeric_limits<double>::infinity();
         if (s.ok && s.used == 0) return finish(LsStop::Breakdown);   // J(x) is zero
         if (s.ok) res.max_cosine = s.max_cosine;
@@ -507,6 +625,22 @@ inline NonlinearLsResult solve_nonlinear_least_squares(const LeastSquaresProblem
             if (s.max_cosine <= opt.gtol) { why = LsStop::Gradient; stop = true; }
             else if (predicted <= opt.ftol * F && lambda <= 1.0) { why = LsStop::SmallReduction; stop = true; }
             else if (std::sqrt(step2) <= opt.xtol * norm(x)) { why = LsStop::SmallStep; stop = true; }
+        }
+        if (learn && s.ok && std::isfinite(Fnew)) {
+            const bool before = second.active;
+            second.active = std::fabs(Fnew - s.F_corrected) < std::fabs(Fnew - s.F_plain);
+            // Rejected with a model that turned out to be the worse one: try the other before increasing the damping.
+            if (!accept && !stop && before != second.active && s.corrected == before) {
+                ++res.stats.rejected;
+                if (switched) lambda = std::max(lambda * nu, 1e-6), nu *= 2.0;
+                switched = true;
+                continue;
+            }
+            if (accept) {
+                switched = false;
+                if (opt.sweep == LsSweep::Predicted) second.learn(fx);
+                second.learnt = false;
+            }
         }
         if (accept) {
             x = std::move(s.y);

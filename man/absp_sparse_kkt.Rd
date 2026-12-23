@@ -39,8 +39,9 @@ A list with elements
 }
 \description{
 Minimises \verb{1/2 x'G x - g'x} subject to \verb{C x = c}, for many unknowns and \strong{few} constraints. Note the \strong{minus} sign
-before \code{g}, as in \code{\link[=absp_kkt]{absp_kkt()}}. The method is the conjugate gradient one, projected on the constraints by Huang's
-method. Besides the matrices it stores about \verb{2 k n} numbers, for \code{k} constraints.
+before \code{g}, as in \code{\link[=absp_kkt]{absp_kkt()}}. The method is the conjugate gradient one, preconditioned by an incomplete Cholesky
+factorization of \code{G} when there is one, and projected on the constraints by Huang's method. Besides the matrices it
+stores about \verb{k n} numbers, for \code{k} constraints, and as many as the nonzeros of \code{G}.
 }
 \section{Errors}{
 

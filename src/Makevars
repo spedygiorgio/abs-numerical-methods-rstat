@@ -1,7 +1,9 @@
 # The compiled library (src/core/, C++17) and its bindings (bindings.c).
 # The matrix products are done by the BLAS that R itself uses; ABSP_STATIC says that the library is
-# compiled here and not linked as a DLL.
+# compiled here and not linked as a DLL; ABSLA_LEVEL2_EXTERNAL that also the methods that take one equation at a time
+# use the BLAS.  The BLAS of R has no single precision: those two products are in single_precision.c.
 CXX_STD = CXX17
-PKG_CPPFLAGS = -Icore/include -DABSP_STATIC -DABSPACK_HAVE_BLAS
+PKG_CPPFLAGS = -Icore/include -DABSP_STATIC -DABSPACK_HAVE_BLAS -DABSLA_LEVEL2_EXTERNAL \
+  -Dsgemm_=abspack_sgemm_ -Dcgemm_=abspack_cgemm_
 PKG_LIBS = $(BLAS_LIBS) $(FLIBS)
-OBJECTS = bindings.o core/src/abspack.o core/src/abspack_iterative.o core/src/kernels.o core/src/blas.o
+OBJECTS = bindings.o single_precision.o core/src/abspack.o core/src/abspack_iterative.o core/src/kernels.o core/src/blas.o

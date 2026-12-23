@@ -24,6 +24,16 @@
 // By default the program tries with float and, if the iteration does not converge, starts again with
 // double (options `factors` and `fallback`).
 //
+// BETWEEN THE TWO: GMRES (solve_refined, square systems; Carson and Higham 2017, 2018).  Factors M in float of an
+// ill-conditioned A do not solve A d = r, but M^{-1} A is still close to the identity except in a few directions,
+// one for each singular value of A below the precision of float.  GMRES on  M^{-1} A d = M^{-1} r  needs about as many
+// iterations as those directions.  An iteration costs 3 n^2 operations against n^3/3 of new factors:
+//   * few small singular values: about 10-20 iterations in all, much cheaper than factors in double;
+//   * singular values spread evenly: hundreds of iterations, much slower.
+// The program cannot know which case it is, so it tries within a small limit of iterations (gmres_iterations) and then
+// goes on to double.  Carson and Higham's theory is for LU; for the implicit LX the convergence has been measured
+// (docs/ITERATIVE_REFINEMENT.md).
+//
 // WHAT "ACCURATE" MEANS.  x is the solution for the numbers STORED in A and b.  If the data are measures with
 // 6 exact digits, the 16 digits of x are not 16 digits of the truth.
 //
@@ -52,7 +62,9 @@
 // =============================================================================================
 #pragma once
 #include <limits>
+#include <random>
 #include <string>
+#include <type_traits>
 
 #include "least_squares.hpp"
 
@@ -63,6 +75,10 @@ enum class FactorPrecision { Single, Double };
 struct RefinedOptions {
     FactorPrecision factors = FactorPrecision::Single;   // precision of the vectors of the ABS method
     bool fallback = true;      // if the iteration fails with Single, start again with Double
+    // GMRES with the factors in Single, tried before Double: iterations allowed in all (square systems only).
+    // 0 = never.  By default n/40, at least 16, for n >= 200 and never below, where new factors cost less than the attempt.
+    std::size_t gmres_iterations = automatic;
+    static constexpr std::size_t automatic = static_cast<std::size_t>(-1);
     std::size_t max_iter = 40; // corrections at most, for each precision
     double tol = 1e-15;        // stop when ||d|| <= tol ||x||
     // Dependence test.  The default is the smallest sensible one, because the purpose of refinement is to treat
@@ -79,6 +95,8 @@ struct RefinedResult {
     bool compatible = true;      // solve_refined: false if a dependent equation is not satisfied
     std::size_t iterations = 0;  // corrections computed, all precisions together
     FactorPrecision factors = FactorPrecision::Single;   // precision that produced x
+    std::size_t gmres_iterations = 0;                    // iterations of GMRES, also if they were not enough
+    bool gmres = false;                                  // x was obtained with GMRES
     // ||d|| / ||x|| of each correction, for the precision that produced x.  corrections[0] is a good ESTIMATE OF
     // THE ERROR of the solution before refinement; their ratio estimates eps_f cond(A).
     Vector corrections;
@@ -183,8 +201,11 @@ template <class Real>
 class LxFactors {
 public:
     std::vector<std::size_t> rows, dependent_rows, pivots;
+    bool doubtful = false;     // an equation that fails the dependence test has been used all the same
 
-    LxFactors(const Matrix& A, double dep_tol) : n_(A.cols) {
+    // use_doubtful: an equation is left out only if its new part is exactly zero.  The factors are then good only as
+    // a preconditioner.
+    LxFactors(const Matrix& A, double dep_tol, bool use_doubtful = false) : n_(A.cols) {
         const std::size_t m = A.rows, n = A.cols, cap = std::min(m, n);
         dep_tol = RowQr<Real>::precision_tol(dep_tol, std::max(m, n));
         std::vector<Real> C(n * cap, Real(0)), s(n), a(n), used(cap);   // C: the compact Abaffian
@@ -206,8 +227,11 @@ public:
                 if (std::fabs(static_cast<double>(v)) > largest) largest = std::fabs(static_cast<double>(v)), at = q;
             }
             if (!(std::sqrt(size) > dep_tol * norm(A.row(i), n))) {
-                dependent_rows.push_back(i);
-                continue;
+                if (!use_doubtful || !(largest > 0) || !std::isfinite(size)) {
+                    dependent_rows.push_back(i);
+                    continue;
+                }
+                doubtful = true;
             }
             const std::size_t k = free_cols[at];
             const Real* pk = C.data() + k * cap;            // direction: p_k = 1, p_{pivots[t]} = pk[t]
@@ -227,16 +251,18 @@ public:
             rows.push_back(i);
         }
     }
-    // The basic solution of the independent equations; b is indexed as the rows of A.
+    // The basic solution of the independent equations; b is indexed as the rows of A.  Work: the arithmetic of the
+    // operations, which can be more precise than the one of the factors.
+    template <class Work = Real>
     Vector solve(const Vector& b) const {
         Vector out(n_, 0.0);
         double size = 0;
         for (std::size_t i : rows) size = std::max(size, std::fabs(b[i]));
         if (!(size > 0)) return out;
-        std::vector<Real> x(rows.size());
+        std::vector<Work> x(rows.size());
         const Real *a = a_.data(), *p = p_.data();
         for (std::size_t t = 0; t < rows.size(); a += t, p += t, ++t) {
-            Real v = -static_cast<Real>(b[rows[t]] / size);
+            Work v = -static_cast<Work>(b[rows[t]] / size);
             for (std::size_t u = 0; u < t; ++u) v += a[u] * x[u];
             v /= s_[t];
             for (std::size_t u = 0; u < t; ++u) x[u] -= v * p[u];
@@ -289,24 +315,150 @@ inline Vector scale_rows(Matrix& A) {
     return f;
 }
 
+// GMRES for  M^{-1} A d = M^{-1} r,  M = the factors f, all in double.  Stops when the norm of the residual of this
+// system is tol times the initial one; `left` is the number of iterations still allowed, and is decreased.
+// Returns false if they are not enough.
 template <class Real>
-RefinedResult solve_refined_with(const Matrix& A, const Vector& b, const RefinedOptions& opt) {
+bool preconditioned_gmres(const Matrix& A, const LxFactors<Real>& f, const Vector& r, double tol, std::size_t& left, Vector& d) {
+    const std::size_t n = A.cols;
+    d.assign(n, 0.0);
+    std::vector<Vector> V{f.template solve<double>(r)};      // orthonormal basis of the Krylov space
+    const double beta = norm(V[0]);
+    if (beta == 0.0) return true;
+    if (!std::isfinite(beta)) return false;
+    for (double& t : V[0]) t /= beta;
+    std::vector<Vector> H;                                  // H[k]: column k of the triangle, after the rotations
+    Vector c, s, g{beta};                                   // rotations and right-hand side of the small problem
+    for (bool done = false; !done;) {
+        const std::size_t k = H.size();
+        if (left == 0) return false;
+        --left;
+        Vector w = f.template solve<double>(matvec(A, V[k])), h(k + 2, 0.0);
+        for (int pass = 0; pass < 2; ++pass)                // twice: the basis stays orthogonal
+            for (std::size_t j = 0; j <= k; ++j) {
+                const double q = dot(V[j], w);
+                h[j] += q;
+                for (std::size_t i = 0; i < n; ++i) w[i] -= q * V[j][i];
+            }
+        const double next = h[k + 1] = norm(w);
+        for (std::size_t j = 0; j < k; ++j) {
+            const double t = c[j] * h[j] + s[j] * h[j + 1];
+            h[j + 1] = c[j] * h[j + 1] - s[j] * h[j];
+            h[j] = t;
+        }
+        const double q = std::hypot(h[k], h[k + 1]);
+        if (!(q > 0) || !std::isfinite(q)) return false;    // the system is singular
+        c.push_back(h[k] / q);
+        s.push_back(h[k + 1] / q);
+        h[k] = q;
+        g.push_back(-s[k] * g[k]);
+        g[k] *= c[k];
+        H.push_back(std::move(h));
+        done = std::fabs(g[k + 1]) <= tol * beta || next == 0.0;
+        if (!done && k + 1 == n) return false;
+        for (double& t : w) t /= next;
+        V.push_back(std::move(w));
+    }
+    for (std::size_t k = H.size(); k-- > 0;) {              // H y = g; y takes the place of g
+        for (std::size_t j = k + 1; j < H.size(); ++j) g[k] -= H[j][k] * g[j];
+        g[k] /= H[k][k];
+        for (std::size_t i = 0; i < n; ++i) d[i] += g[k] * V[k][i];
+    }
+    return true;
+}
+
+// True if A seems to be far from singular: cond(A) < 1e12, estimated from the solution of A y = v with v random.
+// Needed because GMRES also solves compatible singular systems, and gives no sign that the solution is not unique.
+inline Vector random_vector(std::size_t n, unsigned which = 0) {       // always the same ones: the results can be repeated
+    std::mt19937 gen(20261223 + which);
+    std::normal_distribution<double> normal;
+    Vector v(n);
+    for (double& t : v) t = normal(gen);
+    return v;
+}
+inline double condition_estimate(const Matrix& A, const Vector& y, const Vector& v) {   // A y = v
+    return norm(A.data) * norm(y) / norm(v);
+}
+//   One random v can be almost in the range of a singular A by chance (about 1 matrix out of 30000): hence two of them.  The
+// iterations for the second are not taken from the limit, which is meant to stop the hopeless cases.
+template <class Real>
+bool safely_regular(const Matrix& A, const LxFactors<Real>& f, std::size_t& left) {
+    for (unsigned which = 0; which < 2; ++which) {
+        const Vector v = random_vector(A.rows, which);
+        Vector y;
+        std::size_t own = A.rows;
+        if (!preconditioned_gmres(A, f, v, 1e-4, which == 0 ? left : own, y) || !(condition_estimate(A, y, v) < 1e12)) return false;
+    }
+    return true;
+}
+
+template <class Real>
+RefinedResult solve_refined_with(const Matrix& A, const Vector& b, const RefinedOptions& opt, std::size_t gmres_limit = 0) {
     RefinedResult out;
-    const LxFactors<Real> f(A, opt.dep_tol);
+    // A tolerance chosen by the user decides which equations are used: then no doubtful one.
+    const LxFactors<Real> f(A, opt.dep_tol, gmres_limit > 0 && opt.dep_tol < 0);
     out.rank = f.rows.size();
     out.dependent_rows = f.dependent_rows;
     out.x = f.solve(b);
     Vector r(A.rows, 0.0), d;
-    out.converged = refine_loop(opt, out.x, out.corrections, out.iterations, [&] {
+    const auto residual = [&](const Vector& rhs, const Vector& x) {
         for (std::size_t i : f.rows) {
             TwofoldSum s;
-            s.add(b[i]);
-            for (std::size_t j : f.pivots) s.add_product(-A(i, j), out.x[j]);     // x is zero elsewhere
+            s.add(rhs[i]);
+            for (std::size_t j : f.pivots) s.add_product(-A(i, j), x[j]);         // x is zero elsewhere
             r[i] = s.result();
         }
-        d = f.solve(r);
-        return norm(d);
-    }, [&] { for (std::size_t j = 0; j < d.size(); ++j) out.x[j] += d[j]; });
+    };
+    const auto refine = [&](const RefinedOptions& how, const Vector& rhs, Vector& x, Vector& history, std::size_t& iterations) {
+        return refine_loop(how, x, history, iterations, [&] {
+            residual(rhs, x);
+            d = f.solve(r);
+            return norm(d);
+        }, [&] { for (std::size_t j = 0; j < d.size(); ++j) x[j] += d[j]; });
+    };
+    if (!f.doubtful) out.converged = refine(opt, b, out.x, out.corrections, out.iterations);
+    if (out.converged && opt.dep_tol < 0 && out.rank > 0) {
+        // Rounding errors can make a dependent equation look independent, and if the system is compatible the iteration
+        // converges all the same.  With a random right-hand side the equations are not compatible, and it cannot
+        // converge.  The test is needed only if the factors do not show clearly that the equations are independent.
+        //   One random v can be almost compatible by chance: it happened in about 1 singular matrix out of 30000.  Three
+        // independent ones cost three solutions more, little compared with the factors.
+        const double clearly = std::is_same<Real, double>::value ? 1e10 : 1e4;
+        RefinedOptions rough = opt;
+        rough.tol = 1e-3;                                   // enough to see that the corrections decrease
+        const auto passes = [&](unsigned which) {
+            const Vector v = random_vector(A.rows, which);
+            Vector y = f.solve(v), history;
+            std::size_t iterations = 0;
+            return condition_estimate(A, y, v) < clearly || refine(rough, v, y, history, iterations);
+        };
+        if (!passes(0) || !passes(1) || !passes(2)) {
+            out.converged = false;
+            if (std::is_same<Real, double>::value) {        // again, with the tolerance of the other methods
+                RefinedOptions wider = opt;
+                for (double tol : {1e-11, 1e-9}) {          // rarely the rounding errors are larger than 1e-11
+                    wider.dep_tol = tol;
+                    const RefinedResult again = solve_refined_with<Real>(A, b, wider);
+                    if (again.rank < out.rank) return again;
+                }
+            }
+            return out;
+        }
+    }
+    if (out.converged || gmres_limit == 0 || out.rank < A.cols) return out;
+
+    // The same iteration, with the corrections computed by GMRES.
+    std::size_t left = gmres_limit;
+    if (safely_regular(A, f, left)) {
+        out.corrections.clear();
+        // The solution with the factors alone can be wrong in all its digits: the first x also comes from GMRES.
+        out.gmres = preconditioned_gmres(A, f, b, 1e-6, left, out.x) && refine_loop(opt, out.x, out.corrections, out.iterations, [&] {
+            residual(b, out.x);
+            return preconditioned_gmres(A, f, r, 1e-6, left, d) ? norm(d) : std::numeric_limits<double>::infinity();
+        }, [&] { for (std::size_t j = 0; j < d.size(); ++j) out.x[j] += d[j]; });
+        out.converged = out.gmres;
+    }
+    out.gmres_iterations = gmres_limit - left;
     return out;
 }
 
@@ -356,10 +508,11 @@ RefinedResult with_fallback(const RefinedOptions& opt, Run&& with) {
     RefinedResult out = with(opt.factors);
     out.factors = opt.factors;
     if (!out.converged && opt.fallback && opt.factors == FactorPrecision::Single) {
-        const std::size_t before = out.iterations;
+        const std::size_t before = out.iterations, gmres = out.gmres_iterations;
         out = with(FactorPrecision::Double);
         out.factors = FactorPrecision::Double;
         out.iterations += before;
+        out.gmres_iterations = gmres;
     }
     return out;
 }
@@ -375,8 +528,12 @@ inline RefinedResult solve_refined(const Matrix& A, const Vector& b, RefinedOpti
     Vector c = b;
     const Vector f = detail::scale_rows(S);
     for (std::size_t i = 0; i < c.size(); ++i) c[i] *= f[i];
+    const std::size_t n = A.cols;
+    std::size_t limit = opt.gmres_iterations;
+    if (limit == RefinedOptions::automatic) limit = n >= 200 ? std::max<std::size_t>(16, n / 40) : 0;
+    if (A.rows != n) limit = 0;
     RefinedResult out = detail::with_fallback(opt, [&](FactorPrecision p) {
-        RefinedResult r = p == FactorPrecision::Single ? detail::solve_refined_with<float>(S, c, opt)
+        RefinedResult r = p == FactorPrecision::Single ? detail::solve_refined_with<float>(S, c, opt, limit)
                                                        : detail::solve_refined_with<double>(S, c, opt);
         // Rows dependent in float but not in double are not a property of the matrix: use double.
         if (p == FactorPrecision::Single && r.rank < std::min(A.rows, A.cols)) r.converged = false;
