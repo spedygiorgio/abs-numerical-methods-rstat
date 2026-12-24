@@ -30,6 +30,8 @@ template <> struct Precision<double> {
     static constexpr double res_tol = 1e-8;
     static double lx_tol(Int) { return 1e-11; }
     static double huang_tol() { return 1e-11; }
+    // The second opinion and the certificate of implicit LX, kernels.cpp.
+    static constexpr double rounding_tol = 2.2e-10, data_noise = 1e-15, certain_lx = 1e-9, certificate_tol = 2e-15;
     static constexpr double defer_lx[] = {0.3, 0.1, 1e-2, 1e-4, 1e-6, 0.0};   // 0: the last time only dep_tol counts
     static constexpr double defer_huang[] = {1e-2, 1e-4, 1e-6, 0.0};
     static constexpr double loss = 5e-15, unit = 2e-16;

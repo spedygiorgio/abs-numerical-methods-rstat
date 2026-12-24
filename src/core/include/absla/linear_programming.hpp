@@ -79,7 +79,7 @@ struct LpOptions {
 enum class LpStatus {
     Optimal,          // all three relative errors below tol
     LinearSolver,     // Cholesky met a pivot <= 0
-    Stalled,          // no more progress, or iteration limit
+    Stalled,          // no more progress, iteration limit, or data too far apart to be scaled (then x is empty)
     Infeasible,       // no x satisfies the constraints; y proves it
     Unbounded         // the objective has no minimum; ray proves it
 };
@@ -328,6 +328,8 @@ inline LpResult solve_lp(const StandardLp& lp, const LpOptions& opt = {}) {
     const std::size_t m = lp.A.rows, n = lp.A.cols;
     if (lp.b.size() != m || lp.c.size() != n || (!lp.u.empty() && lp.u.size() != n))
         throw std::invalid_argument("solve_lp: wrong size of b, c or u");
+    for (double v : lp.u)
+        if (!(v > 0)) throw std::invalid_argument("solve_lp: upper bounds must be positive");
 
     // ---- scaling: x = S x' , and row i multiplied by R_i -----------------------------------------
     Matrix A = lp.A;
@@ -357,18 +359,24 @@ inline LpResult solve_lp(const StandardLp& lp, const LpOptions& opt = {}) {
     std::vector<char> bounded(n);                 // which variables have an upper bound
     std::size_t pairs = n;                        // number of complementarity products
     double unorm = 0;
+    LpResult best;
+    double best_error = std::numeric_limits<double>::infinity();
     for (std::size_t j = 0; j < n; ++j) {
         bounded[j] = std::isfinite(u[j]);
-        if (bounded[j]) {
-            if (!(u[j] > 0)) throw std::invalid_argument("solve_lp: upper bounds must be positive");
+        if (bounded[j] || std::isnan(u[j])) {
+            // The bounds given are positive (checked above), but one can be so small with respect to the other data that it
+            // becomes zero when it is scaled, or the scaling itself overflows.  Then there is no point inside the bounds to
+            // start from, and we do not know the answer: Stalled, without a point.
+            if (!(u[j] > 0)) {
+                best.primal_error = best.dual_error = best.gap = best_error;
+                return best;
+            }
             ++pairs;
             unorm += u[j] * u[j];
         }
     }
     unorm = std::sqrt(unorm);
 
-    LpResult best;
-    double best_error = std::numeric_limits<double>::infinity();
     detail::LpSystem system(A, opt);
     Vector x(n), t(n, 1.0), y(m), z(n), w(n, 0.0);
     Vector dx, dy, dz(n), dt(n, 0.0), dw(n, 0.0), h(n), d(n, 1.0);

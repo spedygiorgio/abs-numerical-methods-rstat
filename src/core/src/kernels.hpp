@@ -52,9 +52,11 @@ struct LxOf {
 using Lx = LxOf<double>;
 // noise (optional, one number per equation): the rounding error already present in the rows of A, when A is itself
 // the result of a computation.  An equation whose new part is not larger than its noise counts as dependent.
+// adaptive: before an equation is discarded because of dep_tol, repeat the comparison with the unknowns measured in
+// comparable units (kernels.cpp, "A SECOND OPINION").  Only for T = double; the other types ignore it.
 template <class T>
 LxOf<T> implicit_lx(Int m, Int n, Int nrhs, const T* A, Int lda, const Same<T>* B, Int ldb, double dep_tol,
-                    const double* noise = nullptr);
+                    const double* noise = nullptr, bool adaptive = false);
 
 // ---------------------------------------------------------------------------------------------
 // Modified Huang on the COLUMNS of V (p x q):  V = Q R  with Q orthonormal (p x rank) and R (rank x q)

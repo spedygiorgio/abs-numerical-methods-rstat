@@ -23,7 +23,8 @@
 #' @section Errors:
 #' `absp_incompatible`: there is no solution, for example when two equal rows of `A` have independent right-hand
 #' sides. `absp_not_positive_definite`: `conditional` is `TRUE` and `x_cov` is not positive semidefinite (only
-#' partly detected). See [absp_errors].
+#' partly detected). `absp_not_converged`: numbers at the limits of double precision spoiled a step, and there
+#' is no answer. See [absp_errors].
 #' @examples
 #' # x + y = b, where b has mean 2 and variance 4
 #' absp_stochastic(rbind(c(1, 1)), 2, matrix(4))

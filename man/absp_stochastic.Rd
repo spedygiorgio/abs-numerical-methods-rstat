@@ -52,7 +52,8 @@ variance is chosen (Huang's method, \code{G} is the pseudoinverse of \code{A}).
 
 \code{absp_incompatible}: there is no solution, for example when two equal rows of \code{A} have independent right-hand
 sides. \code{absp_not_positive_definite}: \code{conditional} is \code{TRUE} and \code{x_cov} is not positive semidefinite (only
-partly detected). See \link{absp_errors}.
+partly detected). \code{absp_not_converged}: numbers at the limits of double precision spoiled a step, and there
+is no answer. See \link{absp_errors}.
 }
 
 \examples{

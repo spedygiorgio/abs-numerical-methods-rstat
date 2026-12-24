@@ -84,7 +84,8 @@ int solve(Int m, Int n, Int nrhs, const T* A, Int lda, const T* B,
         check_output(X, n, nrhs, 10, "X is NULL");
         check_ld(ldx, n, 11, "ldx must be >= max(1,n)");
         const abspack::LxOf<T> f =
-            abspack::implicit_lx(m, n, nrhs, A, lda, B, ldb, abspack::default_lx_tol<T>(dep_tol, m, n));
+            abspack::implicit_lx(m, n, nrhs, A, lda, B, ldb, abspack::default_lx_tol<T>(dep_tol, m, n), nullptr,
+                                 dep_tol < 0);     // a tolerance chosen by the caller is applied as it is
         f.solution(X, ldx);
         if (rank) *rank = f.rank;
         return abspack::compatible(f.dependent_rows, n, nrhs, A, lda, B, ldb, X, ldx,
@@ -135,7 +136,8 @@ int nullspace(Int m, Int n, const T* A, Int lda, double dep_tol, T* Z,
         require(!std::isnan(dep_tol), 5, "dep_tol is NaN");
         if (Z) check_ld(ldz, n, 7, "ldz must be >= max(1,n)");
         const abspack::LxOf<T> f =
-            abspack::implicit_lx(m, n, 0, A, lda, nullptr, 1, abspack::default_lx_tol<T>(dep_tol, m, n));
+            abspack::implicit_lx(m, n, 0, A, lda, nullptr, 1, abspack::default_lx_tol<T>(dep_tol, m, n), nullptr,
+                                 dep_tol < 0);
         if (Z) f.null_space(Z, ldz);
         if (rank) *rank = f.rank;
         return ABSP_OK;
@@ -568,7 +570,11 @@ int absp_dstochastic(int kind, absp_int m, absp_int n, const double* A, absp_int
         if (G != nullptr) check_ld(ldg, n, 19, "ldg must be >= max(1,n)");
 
         absla::StochasticOptions opt;
-        opt.abs.dep_tol = one_by_one_tol(dep_tol);
+        // Below about 1e-14 the new part of an equation is a rounding error, and the method stops because it cannot divide
+        // by it (usable_denominator in absla/matrix.hpp): such an equation is dependent, also for a caller who asks for
+        // dep_tol = 0.  With H_1 = x1_cov the limit grows with the norm of H_1, at most n.
+        const double smallest_tol = 2e-14 * double(kind == ABSP_STOCH_CONDITIONAL ? std::max<Int>(n, 1) : 1);
+        opt.abs.dep_tol = std::max(one_by_one_tol(dep_tol), smallest_tol);
         if (res_tol >= 0) opt.abs.res_tol = res_tol;
         if (sd_tol >= 0) opt.sd_tol = sd_tol;
         absla::Parameters method = absla::params::huang();
@@ -589,28 +595,49 @@ int absp_dstochastic(int kind, absp_int m, absp_int n, const double* A, absp_int
         absla::Matrix rows = to_rows(m, n, A, lda);
         absla::NormalLaw eta{absla::Vector(b_mean, b_mean + m), S};
         absla::Vector f(static_cast<std::size_t>(m));
+        std::vector<int> power(f.size());                  // f[i] = 2^power[i]
         for (Int i = 0; i < m; ++i) {
-            f[i] = absla::detail::scale_to_one(absla::norm(rows.row(i), rows.cols));
+            double largest = 0;                            // the norm of a row of finite numbers can overflow, its entries not
+            for (Int j = 0; j < n; ++j) largest = std::max(largest, std::fabs(rows(i, j)));
+            f[i] = absla::detail::scale_to_one(largest);
+            power[i] = std::ilogb(f[i]);
             for (Int j = 0; j < n; ++j) rows(i, j) *= f[i];
             eta.mean[i] *= f[i];
         }
+        // One multiplication by f[i] f[j]: two in sequence could overflow or vanish on one side of the diagonal only.  The upper
+        // triangle is a copy, because a small asymmetry, accepted by covariance(), could become large when it is scaled.
+        // The product itself can overflow.  Then all the variances, of b and of x1, are divided by 2^shift, which changes
+        // neither x nor G nor the tests of the redundant equations, and x_cov is multiplied back at the end.
+        int highest = 0;
         for (std::size_t i = 0; i < eta.cov.rows; ++i)
-            for (std::size_t j = 0; j < eta.cov.cols; ++j) eta.cov(i, j) = eta.cov(i, j) * f[i] * f[j];
+            for (std::size_t j = 0; j <= i; ++j)
+                if (eta.cov(i, j) != 0) highest = std::max(highest, std::ilogb(eta.cov(i, j)) + power[i] + power[j]);
+        const int shift = highest > 1000 ? highest - 900 : 0;
+        for (std::size_t i = 0; i < eta.cov.rows; ++i)
+            for (std::size_t j = 0; j <= i; ++j)
+                eta.cov(i, j) = eta.cov(j, i) = std::ldexp(eta.cov(i, j), power[i] + power[j] - shift);
+        if (shift)
+            for (double& t : C1.data) t = std::ldexp(t, -shift);
+        auto no_answer = [&](int status) {
+            fill_nan(x, n, 1, n);
+            fill_nan(x_cov, n, n, ldx_cov);
+            fill_nan(G, n, m, ldg);
+            return status;
+        };
         absla::NormalLaw start{x1_mean ? absla::Vector(x1_mean, x1_mean + n) : absla::Vector(static_cast<std::size_t>(n)), C1};
         absla::StochasticResult r =
             absla::solve_stochastic(rows, eta, method, opt, std::move(start));
 
         if (rank != nullptr) *rank = static_cast<Int>(r.rank);
-        if (!r.compatible || r.breakdown) {
-            fill_nan(x, n, 1, n);
-            fill_nan(x_cov, n, n, ldx_cov);
-            fill_nan(G, n, m, ldg);
-            if (!r.compatible) throw Problem{ABSP_INCOMPATIBLE, r.message};
-            if (kind == ABSP_STOCH_CONDITIONAL) return ABSP_NOT_POSITIVE_DEFINITE;
-            throw std::runtime_error(r.message);
+        if (!r.compatible) {
+            no_answer(ABSP_INCOMPATIBLE);
+            throw Problem{ABSP_INCOMPATIBLE, r.message};
         }
+        if (r.breakdown) return no_answer(kind == ABSP_STOCH_CONDITIONAL ? ABSP_NOT_POSITIVE_DEFINITE : ABSP_NOT_CONVERGED);
         for (std::size_t j = 0; j < r.G.rows; ++j)
             for (std::size_t i = 0; i < r.G.cols; ++i) r.G(j, i) *= f[i];
+        if (shift)
+            for (double& t : r.law.cov.data) t = std::ldexp(t, shift);
         std::copy(r.law.mean.begin(), r.law.mean.end(), x);
         to_columns(r.law.cov, x_cov, ldx_cov);
         to_columns(r.G, G, ldg);
