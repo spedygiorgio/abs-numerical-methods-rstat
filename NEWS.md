@@ -1,4 +1,4 @@
-# abspack 2.2.0.9000 (not released yet)
+# abspack 2.2.0
 
 * First version for R. It has all the functions of the Python package, on the library ABSPACK 2.2.0.
 * `absp_minimize()`: minimum of a smooth function under linear equations and inequalities.
@@ -12,7 +12,7 @@
 * `absp_lp()` recognises problems without a solution, and the error carries the proof: `absp_incompatible` when no point
   satisfies the constraints, the new `absp_unbounded` when the objective decreases without limit. In the first
   development versions both were `absp_not_converged`.
-* C library at core main a29e118. With the default `dep_tol`, `absp_solve()` and `absp_nullspace()` no longer discard an
+* C library 2.2.0. With the default `dep_tol`, `absp_solve()` and `absp_nullspace()` no longer discard an
   equation whose new part is small only because of the units of the unknowns, and check the doubtful equations again at the
   end: five of the 151 Harwell-Boeing matrices now have the right rank. `absp_lstsq_refined()` no longer reports success when
   only the scaled unknowns have converged. `absp_lp()` and `absp_stochastic()` no longer fail with an internal error on small
