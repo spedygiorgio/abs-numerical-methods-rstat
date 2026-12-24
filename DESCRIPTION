@@ -1,6 +1,6 @@
 Package: abspack
 Title: ABS (Abaffy-Broyden-Spedicato) Methods for Linear Systems and Optimisation
-Version: 2.2.0.9000
+Version: 2.2.0
 Authors@R:
     person("Giorgio Alfredo", "Spedicato", role = c("aut", "cre", "cph"),
            email = "spedygiorgio@users.noreply.github.com",

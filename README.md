@@ -101,7 +101,7 @@ The C++ library is in another repository,
 [abs-numerical-methods-core](https://github.com/spedygiorgio/abs-numerical-methods-core), which also explains the methods.
 Here `src/core/` is a copy of the files needed, taken at the commit written in `src/core/COMMIT`. It is a copy, and not a
 git submodule as in the Python package, because `install_github()` leaves submodules out. Do not change it by hand. To move to a newer
-version, for example 2.2.0 once it is released:
+version, for example 2.2.0:
 
 ```
 tools/update_core.sh ../abs-numerical-methods-core 2.2.0
