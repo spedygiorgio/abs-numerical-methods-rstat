@@ -65,10 +65,14 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 | `absp_krylov(A, b, method)` | iterative: `"cg"`, `"gmres"`, `"lsqr"`, `"craig"` and the ABS forms `"abs-cg"`...; `A` may be a function | `x, iterations, residual, history` |
 | `absp_sparse_kkt(G, g, C, c)` | as `absp_kkt`, for sparse matrices and few constraints | `x, multipliers, rank, iterations` |
 | `absp_minimize(f, x0, gradient, A, b, C, d)` | minimise a smooth `f(x)` with `A x = b`, `C x <= d`; gradient optional | `x, y, z, value, iterations, evaluations` |
+| `absp_sparse_minimize(f, x0, gradient, pattern)` | minimise a smooth `f(x)` of many unknowns, without constraints, whose Hessian has the given pattern | `x, value, gradient, iterations, evaluations` |
+| `absp_sparse_secant(B, d, y)` | quasi-Newton update: a matrix `B1` with the pattern of `B` and `B1 d = y`; symmetric, definite or general | a matrix |
 | `absp_nonlinear(f, x0, jacobian)` | `f(x) = 0`, n equations in n unknowns; derivatives optional | `x, residual, iterations, evaluations` |
 | `absp_nonlinear_lstsq(f, x0, jacobian)` | minimise the sum of the squares of `f(x)` | `x, sum_squares, iterations, evaluations` |
 | `absp_isolve(A, b)` | all the integer solutions of `A x = b`, exact | `x, nullspace, rank` |
 | `absp_hermite(A)` | Hermite normal form `A U = [L 0]`, exact | `L, U, rank, pivot_rows` |
+| `absp_iinequalities(A, b)` | all the integer solutions of `A x <= b`, exact, when the rows of `A` are independent | `points, steps, nullspace, complete` |
+| `absp_ilp(A, b, c)` | minimise `c'x` with `A x <= b`, `x` integer, exact, when the rows of `A` are independent | `x, value, bound, ray` |
 | `absp_stream(n, kind)` | equations one at a time: `$add(a, beta)`, `$x`, `$rank`, `$nullspace()` | |
 | `absp_stream(n, "editable")` | also `$remove(i)`, `$rank_one(u, v)` for `A + u v'`, `$set_rhs(b)` | |
 

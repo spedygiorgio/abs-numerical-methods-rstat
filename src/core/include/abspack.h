@@ -86,6 +86,7 @@ enum {
     /* since 2.2.0 */
     ABSP_STOPPED = 7,                /* a function supplied by the caller asked to stop */
     ABSP_UNBOUNDED = 8,              /* the objective decreases without limit (absp_dlp) */
+    ABSP_DEPENDENT_ROWS = 9,         /* the rows of A are linearly dependent, or more than the columns (absp_ilp) */
     ABSP_NO_MEMORY = -1000,
     ABSP_INTERNAL = -1001    /* unexpected failure, please report it */
 };
@@ -513,7 +514,9 @@ enum {
     ABSP_NLS_PREDICTED = 0,   /* ABS: column j of the Jacobian at the point reached after j steps */
     ABSP_NLS_REFRESHED = 1,   /* ABS, with one more derivative and value of f per step: more robust local
                                  convergence when the residuals are large */
-    ABSP_NLS_GAUSS_NEWTON = 2 /* the whole Jacobian at one point (Levenberg-Marquardt), for comparison */
+    ABSP_NLS_GAUSS_NEWTON = 2,/* the whole Jacobian at one point (Levenberg-Marquardt), for comparison */
+    ABSP_NLS_COLUMNS = 3      /* as PREDICTED, but f too is computed at each of those points: with the damping, the
+                                 algorithm of Spedicato and Huang (1992) */
 };
 
 /* d = NULL: write the m numbers f(x) into out.  Otherwise: write the m numbers J(x) d, J the Jacobian. */
@@ -568,9 +571,57 @@ ABSP_API int absp_dminimize(absp_int n, absp_int m, absp_int k,
                             double *x, double *y, double *z, double *value,
                             absp_int *iterations, absp_int *evaluations);
 
+/* Methods for absp_dsparse_secant and absp_dsparse_minimize.  The values never change. */
+enum {
+    ABSP_SECANT_EXPLICIT = 0,     /* symmetric; one row after the other, by an explicit formula (Spedicato, Zhao 1993) */
+    ABSP_SECANT_LEAST_CHANGE = 1, /* symmetric; the nearest to the old matrix (Marwil, Toint): twice the work per update */
+    ABSP_SECANT_GENERAL = 2,      /* not symmetric, any shape: each row by the same formula (Schubert) */
+    ABSP_SECANT_DEFINITE = 3,     /* symmetric positive definite: EXPLICIT, then a correction if needed */
+    ABSP_HESSIAN_DIFFERENCES = 4  /* absp_dsparse_minimize only: differences of gradients, at each iteration */
+};
+
+/* Quasi-Newton update of a sparse matrix: find new_B with the same pattern as B and
+ *        new_B d = y .
+ * B is m x n, given by rows.  Here the pattern matters: zeros can be stored, and are elements that may change; the elements not
+ * stored stay zero.  The columns must not be repeated inside a row.  For the symmetric methods m = n, and
+ * both triangles are given, equal; new_B is then symmetric.
+ *   fixed   (one number per stored element, may be NULL): not 0 = the value in B is prescribed and must not change.  The
+ *           symmetric methods need it equal for (i,j) and (j,i).
+ *   new_val receives the values of new_B, in the order of val.  new_val and val may be the same array.
+ *   failed  (may be NULL) receives -1, or the first row that cannot satisfy the equation.
+ * With the diagonal stored and not prescribed, the symmetric methods satisfy the equation whenever it is possible.
+ * ABSP_INCOMPATIBLE: at least one row has d_j = 0 in all its free elements, and its prescribed elements do not give y_i.  The
+ *   other rows satisfy the equation.
+ * ABSP_NOT_POSITIVE_DEFINITE: only ABSP_SECANT_DEFINITE; no definite matrix was found.  There is none if d'y <= 0.
+ *   new_val then receives the result of ABSP_SECANT_EXPLICIT. */
+ABSP_API int absp_dsparse_secant(int method, absp_int m, absp_int n,
+                                 const absp_int *row_ptr, const absp_int *col, const double *val, const int *fixed,
+                                 const double *d, const double *y,
+                                 double *new_val, absp_int *failed);
+
+/* Minimise a smooth function of MANY unknowns, without constraints, when most elements of its Hessian are known to be
+ * zero, starting from x0.  A trust-region method: each step costs a few products with a sparse matrix.
+ *   row_ptr, col  the elements of the Hessian that can be different from zero (n x n, both triangles; the diagonal is
+ *                 added if missing).
+ *   method        how the Hessian is approximated: not GENERAL nor DEFINITE.  EXPLICIT is recommended: one gradient per
+ *                 iteration.  DIFFERENCES needs fewer iterations and, at each of them, as many gradients more as the
+ *                 pattern requires (3 for a tridiagonal one).
+ *   f             is always called with a gradient.
+ *   tol           (<= 0 means 1e-7) converged when max |g_i| <= tol max(1, max |g_i(x0)|).
+ *   max_iter      <= 0 means 1000.
+ *   x             receives the last point, the best one.  x and x0 may be the same array.
+ *   value, gradient (n elements), iterations and evaluations (calls of f) may be NULL.
+ * The point found is stationary, usually a LOCAL minimum.
+ * ABSP_NOT_CONVERGED: absp_last_error() says why; also when f has no minimum.  ABSP_STOPPED: nothing is written. */
+ABSP_API int absp_dsparse_minimize(int method, absp_int n, const absp_int *row_ptr, const absp_int *col,
+                                   absp_dobjective f, void *data,
+                                   const double *x0, double tol, absp_int max_iter,
+                                   double *x, double *value, double *gradient,
+                                   absp_int *iterations, absp_int *evaluations);
+
 /* ---- integer systems, exact ----------------------------------------------------------------- */
 
-/* All of this section: since 2.1.0.
+/* All of this section: since 2.1.0; absp_iinequalities and absp_ilp since 2.2.0.
  * The data are 64-bit integers.  The results may be much larger, whatever the size of the data (in a
  * Hermite form they are often as large as a determinant), so they are returned in an opaque object, a
  * matrix of integers of ANY size.  Read it with absp_integers_get when the entries fit in 64 bits, and
@@ -605,6 +656,36 @@ ABSP_API int absp_isolve(absp_int m, absp_int n, const int64_t *A, absp_int lda,
  *   pivot_rows (may be NULL) has room for m elements; the first `rank` are written. */
 ABSP_API int absp_ihermite(absp_int m, absp_int n, const int64_t *A, absp_int lda, int reduction,
                            absp_integers **L, absp_integers **U, absp_int *rank, absp_int *pivot_rows);
+
+/* All the INTEGER solutions of the inequalities A x <= b, with A m x n of full row rank, so m <= n (Esmaeili,
+ * Mahdavi-Amiri, Spedicato 2001).  They always exist.  Each one is written in exactly one way as
+ *        X_k - M eta + N q ,      eta >= 0 and q integer vectors, X_k one of the columns of X.
+ *   X  receives an n x K object.  K can be very large: if it is above max_points only one solution is computed, and
+ *      complete (may be NULL) receives 0 instead of 1.  max_points must be >= 1.
+ *   M  receives an n x m object: A M is diagonal and positive.  N an n x (n - m) one, a basis of the integer null space.
+ *   X, M and N may be NULL if not wanted.
+ * ABSP_DEPENDENT_ROWS: this method does not apply; X, M and N are set to NULL. */
+ABSP_API int absp_iinequalities(absp_int m, absp_int n, const int64_t *A, absp_int lda, const int64_t *b,
+                                int reduction, absp_int max_points,
+                                absp_integers **X, absp_integers **M, absp_integers **N, int *complete);
+
+/* Integer linear programming with at most as many inequalities as unknowns, exact:
+ *        minimise c'x   subject to   A x <= b ,  x integer        (A m x n of full row rank)
+ * The unknowns have no sign: x >= 0 must be written among the inequalities.
+ *   max_steps  limits the work, measured in elementary steps.  <= 0: a default that always finds the optimum when the vectors
+ *              A x are at least one integer vector out of 2 millions (for m = n: |det A| up to 2 millions), and beyond that
+ *              only on favourable problems.
+ *   x          receives an n x 1 object that satisfies the inequalities, whatever the status is.
+ *   value      a 1 x 1 object, c'x.
+ *   ray        an n x 1 object if the status is ABSP_UNBOUNDED, NULL otherwise: x + k ray satisfies the inequalities for every
+ *              integer k >= 0, and c'ray < 0.
+ *   bound      a 1 x 1 object: no solution has c'x below it.  It is the optimum of the real problem, rounded up; NULL if unbounded.
+ *   x, value, ray and bound may be NULL if not wanted.
+ * ABSP_UNBOUNDED.  ABSP_NOT_CONVERGED: max_steps reached; x is the best point found.
+ * ABSP_DEPENDENT_ROWS: this method does not apply; all the objects are set to NULL. */
+ABSP_API int absp_ilp(absp_int m, absp_int n, const int64_t *c, const int64_t *A, absp_int lda, const int64_t *b,
+                      absp_int max_steps,
+                      absp_integers **x, absp_integers **value, absp_integers **ray, absp_integers **bound);
 
 /* Number of rows and columns; either pointer may be NULL. */
 ABSP_API int absp_integers_size(const absp_integers *M, absp_int *rows, absp_int *columns);

@@ -208,3 +208,70 @@ absp_sparse_kkt <- function(G, g, C = NULL, c = NULL, tol = 1e-10, dep_tol = NUL
   check_status(answer, if (answer$status == 3L) result)
   result
 }
+
+#' Quasi-Newton update of a sparse matrix
+#'
+#' Finds the matrix `B1` close to `B`, with the same pattern, that satisfies `B1 d = y`. In a quasi-Newton method `d` is the step
+#' and `y` the change of the gradient, or of the values of the equations.
+#'
+#' | Method | Matrix |
+#' |---|---|
+#' | `"explicit"` | symmetric; one row after the other with an explicit formula (Spedicato and Zhao 1993) |
+#' | `"least_change"` | symmetric; the nearest to `B` (Marwil, Toint), with twice the work |
+#' | `"general"` | not symmetric, any shape (Schubert) |
+#' | `"definite"` | symmetric positive definite; `"explicit"` followed by a correction if needed |
+#'
+#' @param B Matrix with `m` rows and `n` columns, of the package Matrix or an ordinary one. In a sparse matrix of the package
+#'   Matrix the elements stored may change, **zeros included**, and the others stay zero. In an ordinary matrix the elements
+#'   different from zero may change.
+#' @param d Vector of `n` elements.
+#' @param y Vector of `m` elements.
+#' @param method See the table.
+#' @param fixed Matrix of the size of `B`, `TRUE` or different from zero where the element of `B` must not change.
+#'   Symmetric for the symmetric methods. `NULL`: all of them may change.
+#' @return The matrix `B1`: of class `dgCMatrix` if `B` is of the package Matrix, otherwise an ordinary one.
+#' @section Errors:
+#' `absp_incompatible`: some rows cannot satisfy the equation, because `d` is zero at all their elements that may change; the
+#' `result` of the error satisfies it in the other rows. `absp_not_positive_definite`: no definite matrix was found, and there is
+#' none if `sum(d * y) <= 0`; the `result` is that of `"explicit"`. See [absp_errors].
+#' @references
+#' Spedicato, E., Zhao, J. (1993). Explicit general solution of the quasi-Newton equation with sparsity and symmetry.
+#' *Optimization Methods and Software* 2, 311-319.
+#' @seealso [absp_sparse_minimize()], which uses these updates.
+#' @examples
+#' B <- rbind(c(2, 1, 0), c(1, 2, 1), c(0, 1, 2))
+#' B1 <- absp_sparse_secant(B, c(1, 0, 0), c(3, 2, 0))
+#' B1
+#' B1 %*% c(1, 0, 0)
+#' @export
+absp_sparse_secant <- function(B, d, y, method = "explicit", fixed = NULL) {
+  code <- as_choice(method, c("explicit", "least_change", "general", "definite"), "method")
+  rows <- as_rows(B, "B")
+  d <- as_real_vector(d, "d", rows$n)
+  y <- as_real_vector(y, "y", rows$m)
+  row_of <- function(s) rep.int(seq_len(s$m), diff(s$row_ptr))
+  if (!is.null(fixed)) {
+    marks <- as_rows(fixed, "fixed")
+    if (marks$m != rows$m || marks$n != rows$n) {
+      wrong("fixed must have the size of B, %d x %d, not %d x %d", rows$m, rows$n, marks$m, marks$n)
+    }
+    # Each element is identified by one number, a double because it may be large.
+    place <- function(s) (row_of(s) - 1) * s$n + s$col
+    fixed <- as.integer(place(rows) %in% place(marks)[marks$val != 0])
+  }
+  answer <- .Call(bind_sparse_secant, code, rows, fixed, d, y)
+  if (answer$status == 1L) {
+    answer$message <- sprintf(
+      "row %d cannot satisfy the equation: d is zero at all its elements that may change", answer$failed + 1L
+    )
+  }
+  if (isS4(B)) {
+    result <- methods::new("dgRMatrix", p = rows$row_ptr, j = rows$col, x = answer$val, Dim = dim(B), Dimnames = dimnames(B))
+    result <- as(result, "CsparseMatrix")
+  } else {
+    result <- matrix(0, rows$m, rows$n, dimnames = dimnames(B))
+    result[cbind(row_of(rows), rows$col + 1L)] <- answer$val
+  }
+  check_status(answer, result)
+  result
+}

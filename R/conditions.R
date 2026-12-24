@@ -10,6 +10,7 @@
 #' | `absp_unbounded` | the objective decreases without limit: there is no minimum |
 #' | `absp_singular` | the minimiser does not exist or is not unique |
 #' | `absp_not_positive_definite` | the matrix is not positive definite |
+#' | `absp_dependent_rows` | the rows of the matrix are linearly dependent, or more than its columns: the method does not apply |
 #' | `absp_not_converged` | the iteration stopped before reaching the tolerance |
 #'
 #' All of them are also `absp_error`. The element `result` of the error is what was computed in spite of the
@@ -37,7 +38,8 @@ problem_classes <- list(
   c("absp_no_integer_solution", "absp_incompatible"),
   NULL,
   NULL,
-  "absp_unbounded"
+  "absp_unbounded",
+  "absp_dependent_rows"
 )
 
 # Turns a status different from 0 into an error.  `answer` is the list made by the C code, `result` what was

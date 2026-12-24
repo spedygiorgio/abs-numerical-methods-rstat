@@ -304,6 +304,21 @@ static SEXP bind_sparse_kkt(SEXP G_r, SEXP g, SEXP C_r, SEXP c, SEXP tol, SEXP d
     return list;
 }
 
+/* fixed is NULL or has one integer for each stored number.  failed counts from 0, and is -1 if there is no such row. */
+static SEXP bind_sparse_secant(SEXP method, SEXP B_r, SEXP fixed, SEXP d, SEXP y) {
+    const sparse_rows B = as_sparse_rows(B_r);
+    SEXP val = PROTECT(nan_vector(XLENGTH(VECTOR_ELT(B_r, 4))));
+    absp_int failed = -1;
+    const int status = absp_dsparse_secant(asInteger(method), B.m, B.n, B.row_ptr, B.col, B.val,
+                                           isNull(fixed) ? NULL : INTEGER(fixed), REAL(d), REAL(y), REAL(val), &failed);
+    const char *names[] = {"val", "failed", NULL};
+    SEXP failed_r = PROTECT(count(failed));
+    SEXP results[] = {val, failed_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(2);
+    return list;
+}
+
 /* ---- functions written in R ---------------------------------------------------------------------- */
 
 /* The library calls a function of the user, and that function may fail or be interrupted.  R would then jump
@@ -525,6 +540,26 @@ static SEXP bind_minimize(SEXP f, SEXP gradient, SEXP A, SEXP b, SEXP C, SEXP d,
     return list;
 }
 
+/* The values of the matrix `pattern` are not used. */
+static SEXP bind_sparse_minimize(SEXP method, SEXP pattern, SEXP f, SEXP gradient, SEXP x0, SEXP tol, SEXP max_iter) {
+    const sparse_rows P = as_sparse_rows(pattern);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)P.n)), slope = PROTECT(nan_vector((R_xlen_t)P.n));
+    objective_data o = {{PROTECT(R_MakeUnwindCont()), 0}, f, gradient, P.n};
+    double value = R_NaN;
+    absp_int iterations = 0, evaluations = 0;
+    const int status = absp_dsparse_minimize(asInteger(method), P.n, P.row_ptr, P.col, call_objective, &o, REAL(x0),
+                                             asReal(tol), asInteger(max_iter), REAL(x), &value, REAL(slope), &iterations,
+                                             &evaluations);
+    finish_jump(&o.calls);
+    const char *names[] = {"x", "value", "gradient", "iterations", "evaluations", NULL};
+    SEXP value_r = PROTECT(ScalarReal(value)), iterations_r = PROTECT(count(iterations));
+    SEXP evaluations_r = PROTECT(count(evaluations));
+    SEXP results[] = {x, value_r, slope, iterations_r, evaluations_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(6);
+    return list;
+}
+
 /* ---- equations arriving one at a time ------------------------------------------------------------ */
 
 /* Called by R when the stream is no longer reachable. */
@@ -724,6 +759,51 @@ static SEXP bind_hermite(SEXP A, SEXP reduction) {
     return list;
 }
 
+static SEXP bind_iinequalities(SEXP A, SEXP b, SEXP reduction, SEXP max_points) {
+    const int m = nrows(A), n = ncols(A);
+    const int64_t *Ai = as_int64(A, "A"), *bi = as_int64(b, "b");
+    SEXP Xp = PROTECT(new_integers()), Mp = PROTECT(new_integers()), Np = PROTECT(new_integers());
+    absp_integers *X = NULL, *M = NULL, *N = NULL;
+    int complete = 0;
+    const int status = absp_iinequalities(m, n, Ai, leading(m), bi, asInteger(reduction), asInteger(max_points), &X, &M, &N,
+                                          &complete);
+    R_SetExternalPtrAddr(Xp, X);
+    R_SetExternalPtrAddr(Mp, M);
+    R_SetExternalPtrAddr(Np, N);
+    const char *names[] = {"complete", "points", "steps", "nullspace", NULL};
+    SEXP complete_r = PROTECT(ScalarLogical(complete));
+    SEXP results[] = {complete_r, R_NilValue, R_NilValue, R_NilValue};
+    SEXP list = PROTECT(answer(status, names, results));
+    SET_VECTOR_ELT(list, 3, from_integers(Xp));
+    SET_VECTOR_ELT(list, 4, from_integers(Mp));
+    SET_VECTOR_ELT(list, 5, from_integers(Np));
+    release_integers(Xp);
+    release_integers(Mp);
+    release_integers(Np);
+    UNPROTECT(5);
+    return list;
+}
+
+static SEXP bind_ilp(SEXP A, SEXP b, SEXP c, SEXP max_steps) {
+    const int m = nrows(A), n = ncols(A);
+    const int64_t *Ai = as_int64(A, "A"), *bi = as_int64(b, "b"), *ci = as_int64(c, "c");
+    absp_integers *found[4] = {NULL, NULL, NULL, NULL}; /* x, value, ray, bound */
+    SEXP pointers[4];
+    for (int i = 0; i < 4; ++i) pointers[i] = PROTECT(new_integers());
+    const int status = absp_ilp(m, n, ci, Ai, leading(m), bi, asInteger(max_steps), &found[0], &found[1], &found[2],
+                                &found[3]);
+    for (int i = 0; i < 4; ++i) R_SetExternalPtrAddr(pointers[i], found[i]);
+    const char *names[] = {"x", "value", "ray", "bound", NULL};
+    SEXP results[] = {R_NilValue, R_NilValue, R_NilValue, R_NilValue};
+    SEXP list = PROTECT(answer(status, names, results));
+    for (int i = 0; i < 4; ++i) {
+        SET_VECTOR_ELT(list, i + 2, from_integers(pointers[i])); /* NULL for those that the library did not create */
+        release_integers(pointers[i]);
+    }
+    UNPROTECT(5);
+    return list;
+}
+
 /* ---- registration ------------------------------------------------------------------------------- */
 
 #define ENTRY(name, arguments) {#name, (DL_FUNC)&name, arguments}
@@ -739,10 +819,12 @@ static const R_CallMethodDef entries[] = {
     ENTRY(bind_stochastic, 9),
     ENTRY(bind_sparse_solve, 5),
     ENTRY(bind_sparse_kkt, 7),
+    ENTRY(bind_sparse_secant, 5),
     ENTRY(bind_krylov, 8),
     ENTRY(bind_nonlinear, 8),
     ENTRY(bind_nonlinear_lstsq, 7),
     ENTRY(bind_minimize, 9),
+    ENTRY(bind_sparse_minimize, 7),
     ENTRY(bind_stream_create, 4),
     ENTRY(bind_stream_add, 3),
     ENTRY(bind_stream_solution, 2),
@@ -752,6 +834,8 @@ static const R_CallMethodDef entries[] = {
     ENTRY(bind_stream_set_rhs, 2),
     ENTRY(bind_isolve, 3),
     ENTRY(bind_hermite, 2),
+    ENTRY(bind_iinequalities, 4),
+    ENTRY(bind_ilp, 4),
     {NULL, NULL, 0}
 };
 

@@ -1,6 +1,7 @@
 // abspack_iterative.cpp - the part of the C interface (abspack.h) on sparse matrices, iterative methods and
 // nonlinear problems.  As in abspack.cpp, every function checks the arguments, calls the algorithm of the
 // header-only core and translates the outcome into a status code.
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -18,6 +19,7 @@
 #include "absla/nonlinear_robust.hpp"
 #include "absla/sparse.hpp"
 #include "absla/sparse_lx.hpp"
+#include "absla/sparse_secant.hpp"
 #include "abspack.h"
 #include "interface.hpp"
 
@@ -64,6 +66,47 @@ absla::SparseMatrix read_sparse(Int m, Int n, const Int* row_ptr, const Int* col
     S.col.assign(col, col + entries);
     S.val.assign(val, val + entries);
     return S;
+}
+
+// A pattern, whose stored zeros count.  row_ptr and col are the arguments number `first` and first+1.  In the result the columns
+// are in increasing order; from[q] is the place in the arrays of the caller of entry q, or -1 for a diagonal entry added.
+absla::SparseMatrix read_pattern(Int m, Int n, const Int* row_ptr, const Int* col, int first, bool add_diagonal, std::vector<Int>& from) {
+    require(row_ptr != nullptr, first, "row_ptr is NULL");
+    require(row_ptr[0] == 0, first, "row_ptr must start from 0");
+    for (Int i = 0; i < m; ++i) require(row_ptr[i] <= row_ptr[i + 1], first, "row_ptr must not decrease");
+    require(col != nullptr || row_ptr[m] == 0, first + 1, "col is NULL");
+    absla::SparseMatrix S;
+    S.rows = static_cast<std::size_t>(m);
+    S.cols = static_cast<std::size_t>(n);
+    from.clear();
+    std::vector<std::pair<Int, Int>> row;          // (column, place)
+    for (Int i = 0; i < m; ++i) {
+        row.clear();
+        bool diagonal = false;
+        for (Int q = row_ptr[i]; q < row_ptr[i + 1]; ++q) {
+            require(col[q] >= 0 && col[q] < n, first + 1, "there is no such column");
+            diagonal = diagonal || col[q] == i;
+            row.emplace_back(col[q], q);
+        }
+        if (add_diagonal && !diagonal) row.emplace_back(i, Int(-1));
+        std::sort(row.begin(), row.end());
+        for (std::size_t k = 0; k < row.size(); ++k) {
+            require(k == 0 || row[k - 1].first < row[k].first, first + 1, "a column is repeated in a row");
+            S.col.push_back(static_cast<std::size_t>(row[k].first));
+            from.push_back(row[k].second);
+        }
+        S.row_ptr.push_back(S.col.size());
+    }
+    S.val.assign(S.col.size(), 0.0);
+    return S;
+}
+// The entry (j,i) of each entry (i,j), as detail::transposed_entries, with a message for the caller.
+std::vector<std::size_t> require_symmetric(const absla::SparseMatrix& S, int position) {
+    try {
+        return absla::detail::transposed_entries(S);
+    } catch (const std::invalid_argument&) {
+        throw BadArgument{position, "the pattern is not symmetric"};
+    }
 }
 
 // Does x satisfy all the equations, with the tolerance used for the redundant ones?
@@ -411,7 +454,7 @@ int absp_dnonlinear_lstsq(int method, absp_int m, absp_int n, absp_dresiduals f,
                           const double* x0, double tol, absp_int max_iter, double* x, double* sum_squares,
                           absp_int* iterations, absp_int* evaluations) {
     return guarded([&]() -> int {
-        require(method >= ABSP_NLS_PREDICTED && method <= ABSP_NLS_GAUSS_NEWTON, 1, "unknown method");
+        require(method >= ABSP_NLS_PREDICTED && method <= ABSP_NLS_COLUMNS, 1, "unknown method");
         require(m >= 1, 2, "m must be >= 1");
         require(n >= 1, 3, "n must be >= 1");
         require(f != nullptr, 4, "f is NULL");
@@ -435,6 +478,7 @@ int absp_dnonlinear_lstsq(int method, absp_int m, absp_int n, absp_dresiduals f,
         absla::NonlinearLsOptions opt;
         opt.sweep = method == ABSP_NLS_PREDICTED   ? absla::LsSweep::Predicted
                     : method == ABSP_NLS_REFRESHED ? absla::LsSweep::Refreshed
+                    : method == ABSP_NLS_COLUMNS   ? absla::LsSweep::Columns
                                                    : absla::LsSweep::Frozen;
         if (tol > 0) opt.gtol = tol;
         opt.max_iter = limited(max_iter, opt.max_iter);
@@ -526,6 +570,95 @@ int absp_dminimize(absp_int n, absp_int m, absp_int k, absp_dobjective f, int de
             case Status::IterationLimit: throw Problem{ABSP_NOT_CONVERGED, "max_iter reached before the tolerance"};
             default:
                 throw Problem{ABSP_NOT_CONVERGED, "f does not decrease any more, but x does not satisfy the test: is the gradient "
+                                                  "right, and f smooth?"};
+        }
+    });
+}
+
+int absp_dsparse_secant(int method, absp_int m, absp_int n, const absp_int* row_ptr, const absp_int* col, const double* val,
+                        const int* fixed, const double* d, const double* y, double* new_val, absp_int* failed) {
+    return guarded([&]() -> int {
+        require(method >= ABSP_SECANT_EXPLICIT && method <= ABSP_SECANT_DEFINITE, 1, "unknown method");
+        const bool symmetric = method != ABSP_SECANT_GENERAL;
+        require(m >= 0, 2, "m must be >= 0");
+        require(n >= 0, 3, "n must be >= 0");
+        require(!symmetric || m == n, 3, "a symmetric method needs a square matrix");
+        std::vector<Int> from;
+        absla::SparseMatrix B = read_pattern(m, n, row_ptr, col, 4, false, from);
+        const Int entries = Int(B.nnz());
+        check_input(val, entries, 1, entries, 6, "val is NULL or contains NaN or infinity");
+        for (std::size_t q = 0; q < from.size(); ++q) B.val[q] = val[from[q]];
+        absla::SecantOptions opt;
+        if (fixed)
+            for (Int q : from) opt.fixed.push_back(fixed[q] != 0);
+        if (symmetric) {
+            const std::vector<std::size_t> back = require_symmetric(B, 5);
+            for (std::size_t q = 0; q < back.size(); ++q) {
+                require(B.val[q] == B.val[back[q]], 6, "the matrix is not symmetric");
+                require(!fixed || opt.fixed[q] == opt.fixed[back[q]], 7, "fixed is not symmetric");
+            }
+        }
+        check_input(d, n, 1, n, 8, "d is NULL or contains NaN or infinity");
+        check_input(y, m, 1, m, 9, "y is NULL or contains NaN or infinity");
+        require(new_val != nullptr || entries == 0, 10, "new_val is NULL");
+
+        const Vector step(d, d + n), change(y, y + m);
+        absla::SecantResult r = method == ABSP_SECANT_GENERAL        ? absla::secant_update(std::move(B), step, change, opt)
+                                : method == ABSP_SECANT_LEAST_CHANGE ? absla::least_change_secant_update(std::move(B), step, change, opt)
+                                                                     : absla::symmetric_secant_update(std::move(B), step, change, opt);
+        bool definite = true;
+        if (method == ABSP_SECANT_DEFINITE && r.compatible && all_finite(r.B.val)) {
+            absla::SparseMatrix P = r.B;
+            definite = absla::make_definite(P, step, opt) && all_finite(P.val);
+            if (definite) r.B = std::move(P);
+        }
+        for (std::size_t q = 0; q < from.size(); ++q) new_val[from[q]] = r.B.val[q];
+        if (failed) *failed = r.compatible ? -1 : Int(*std::min_element(r.failed_rows.begin(), r.failed_rows.end()));
+        if (!all_finite(r.B.val)) throw Problem{ABSP_NOT_CONVERGED, "overflow"};
+        return !r.compatible ? ABSP_INCOMPATIBLE : definite ? ABSP_OK : ABSP_NOT_POSITIVE_DEFINITE;
+    });
+}
+
+int absp_dsparse_minimize(int method, absp_int n, const absp_int* row_ptr, const absp_int* col, absp_dobjective f, void* data,
+                          const double* x0, double tol, absp_int max_iter, double* x, double* value, double* gradient,
+                          absp_int* iterations, absp_int* evaluations) {
+    return guarded([&]() -> int {
+        absla::SparseMinimizeOptions opt;
+        switch (method) {
+            case ABSP_SECANT_EXPLICIT: opt.hessian = absla::SparseHessian::Explicit; break;
+            case ABSP_SECANT_LEAST_CHANGE: opt.hessian = absla::SparseHessian::LeastChange; break;
+            case ABSP_HESSIAN_DIFFERENCES: opt.hessian = absla::SparseHessian::Differences; break;
+            default: throw BadArgument{1, "unknown method, or not suitable for a minimisation"};
+        }
+        require(n >= 1, 2, "n must be >= 1");
+        std::vector<Int> from;
+        const absla::SparseMatrix pattern = read_pattern(n, n, row_ptr, col, 3, true, from);
+        require_symmetric(pattern, 4);
+        require(f != nullptr, 5, "f is NULL");
+        check_input(x0, n, 1, n, 7, "x0 is NULL or contains NaN or infinity");
+        require(!std::isnan(tol), 8, "tol is NaN");
+        require(x != nullptr, 10, "x is NULL");
+        if (tol > 0) opt.tol = tol;
+        opt.max_iter = limited(max_iter, opt.max_iter);
+
+        const auto objective = [&](const Vector& p, Vector& g) {
+            double v = kNaN;
+            if (f(p.data(), &v, g.data(), data) != 0) stopped();
+            return v;
+        };
+        const absla::SparseMinimizeResult r = absla::minimize_sparse(objective, pattern, Vector(x0, x0 + n), opt);
+        std::copy(r.x.begin(), r.x.end(), x);
+        if (value) *value = r.f;
+        if (gradient) std::copy(r.g.begin(), r.g.end(), gradient);
+        if (iterations) *iterations = r.iterations;
+        if (evaluations) *evaluations = Int(r.evaluations);
+        using Status = absla::SparseMinimizeStatus;
+        switch (r.status) {
+            case Status::Converged: return ABSP_OK;
+            case Status::IterationLimit: throw Problem{ABSP_NOT_CONVERGED, "max_iter reached before the tolerance"};
+            case Status::Undefined: throw Problem{ABSP_NOT_CONVERGED, "f or its gradient is not finite at the starting point"};
+            default:
+                throw Problem{ABSP_NOT_CONVERGED, "f does not decrease any more, but the gradient is not small: is the gradient "
                                                   "right, and f smooth?"};
         }
     });

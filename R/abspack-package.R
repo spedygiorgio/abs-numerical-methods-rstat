@@ -17,10 +17,14 @@
 #' | [absp_krylov()] | iterative methods: CG, GMRES, LSQR, Craig and their ABS forms |
 #' | [absp_sparse_kkt()] | sparse quadratic programming with few equality constraints |
 #' | [absp_minimize()] | minimum of a smooth function under linear constraints |
+#' | [absp_sparse_minimize()] | minimum of a function of many unknowns whose Hessian is sparse |
+#' | [absp_sparse_secant()] | quasi-Newton update of a sparse matrix |
 #' | [absp_nonlinear()] | systems of nonlinear equations |
 #' | [absp_nonlinear_lstsq()] | nonlinear least squares |
 #' | [absp_isolve()] | all the integer solutions of `A x = b`, exact |
 #' | [absp_hermite()] | Hermite normal form of an integer matrix, exact |
+#' | [absp_iinequalities()] | all the integer solutions of `A x <= b`, exact, for independent rows |
+#' | [absp_ilp()] | integer linear programming, exact, for independent rows |
 #' | [absp_stream()] | equations that arrive one at a time, and can be removed or changed |
 #'
 #' The names are those of the Python package `abspack`, with the prefix `absp_` of the C library: without it,
