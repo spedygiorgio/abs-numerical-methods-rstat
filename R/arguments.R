@@ -65,7 +65,8 @@ as_constraints <- function(M, v, n, names) {
   list(M, as_real_vector(v, names[2], nrow(M)))
 }
 
-# Matrix as the C code wants it when it is sparse: a list with the size and the nonzero numbers, row by row.
+# Matrix as the C code wants it when it is sparse: a list with the size and the nonzero numbers, row by row.  The zeros
+# stored in a matrix of the package Matrix are kept, and elements given twice are added.
 # `col` counts from 0; the numbers of row i are those from row_ptr[i] + 1 to row_ptr[i + 1].
 as_rows <- function(x, name) {
   if (isS4(x) && inherits(x, "Matrix")) { # of the package Matrix, which has loaded it if such an object exists
@@ -142,7 +143,7 @@ as_count <- function(x, name, lowest = 1L) {
 }
 
 # Largest number of steps; 0 asks the C function for its default.
-as_limit <- function(x) if (is.null(x)) 0L else as_count(x, "max_iter")
+as_limit <- function(x, name = "max_iter") if (is.null(x)) 0L else as_count(x, name)
 
 # Integers, as doubles when they are exact in a double, that is, up to 2^53, otherwise as texts.
 as_whole <- function(x, name) {

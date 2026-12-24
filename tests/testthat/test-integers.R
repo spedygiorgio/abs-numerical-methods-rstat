@@ -121,3 +121,102 @@ test_that("numbers of the package gmp", {
   A <- gmp::as.bigz(matrix(c(6, 10), 1))
   expect_identical(absp_isolve(A, gmp::as.bigz(4)), absp_isolve(t(c(6, 10)), 4))
 })
+
+independent_rows <- function(m, n, largest = 4) {
+  repeat {
+    A <- matrix(sample(-largest:largest, m * n, TRUE), m)
+    if (absp_isolve(A, numeric(m))$rank == m) return(A)
+  }
+}
+
+test_that("inequalities: every vector of a box has the form promised exactly when it is a solution", {
+  for (size in list(c(1, 1), c(1, 2), c(2, 2), c(2, 3), c(3, 3))) {
+    m <- size[1]
+    n <- size[2]
+    set.seed(10 * m + n)
+    box <- unname(t(as.matrix(expand.grid(rep(list(-3:3), n)))))
+    for (trial in 1:6) {
+      A <- independent_rows(m, n, if (m < 3) 4 else 2)
+      b <- sample(-6:6, m, TRUE)
+      r <- absp_iinequalities(A, b, reduction = reductions[trial %% 3 + 1])
+      D <- A %*% r$steps
+      step <- D[cbind(1:m, 1:m)]
+      expect_true(r$complete && all(step > 0) && all(D[row(D) != col(D)] == 0))
+      expect_identical(dim(r$nullspace), c(as.integer(n), as.integer(n - m)))
+      expect_true(all(A %*% r$nullspace == 0) && all(A %*% r$points <= b))
+      # x = X_k - M eta + N q: then A X_k - A x = D eta, and what is left must be an integer combination of N.
+      found <- numeric(ncol(box))
+      for (k in seq_len(ncol(r$points))) {
+        eta <- drop(A %*% r$points[, k]) - A %*% box
+        whole <- colSums(eta %% step != 0) == 0 & colSums(eta < 0) == 0
+        rest <- box - r$points[, k] + r$steps %*% (eta %/% step)
+        q <- if (n > m) round(pseudoinverse(r$nullspace) %*% rest) else matrix(0, 0, ncol(box))
+        found <- found + (whole & colSums(r$nullspace %*% q != rest) == 0)
+      }
+      expect_identical(found, as.numeric(colSums(A %*% box > b) == 0))
+    }
+  }
+})
+
+test_that("inequalities: many points, names, large numbers", {
+  A <- rbind(c(u = 1000, v = 1), c(1, 1000))
+  r <- absp_iinequalities(A, c(1500, -1))
+  expect_false(r$complete)
+  expect_identical(dim(r$points), 2:1)
+  expect_identical(rownames(r$points), c("u", "v"))
+  expect_true(all(A %*% r$points <= c(1500, -1)))
+  r <- absp_iinequalities(rbind(c("4611686018427387904", "1", "0"), c("3", "2305843009213693952", "5")), c(1, -1))
+  expect_type(r$nullspace, "character")
+  expect_error(absp_iinequalities(matrix(1), 1, max_points = 0), "max_points")
+  expect_error(absp_iinequalities(matrix(1), 1:2), "b must have 1 elements")
+})
+
+test_that("integer programs, against a search in a box", {
+  for (n in 1:3) {
+    set.seed(n)
+    box <- unname(t(as.matrix(expand.grid(rep(list(-20:20), n)))))
+    outcomes <- character()
+    for (trial in 1:25) {
+      A <- independent_rows(n, n)
+      b <- sample(-6:6, n, TRUE)
+      c <- if (trial %% 3) -drop(sample(0:3, n, TRUE) %*% A) else sample(-4:4, n, TRUE)
+      r <- tryCatch(absp_ilp(A, b, c), absp_unbounded = identity)
+      if (inherits(r, "error")) {
+        r <- r$result
+        expect_true(all(A %*% r$ray <= 0) && sum(c * r$ray) < 0 && is.null(r$bound))
+        outcomes <- union(outcomes, "unbounded")
+      } else {
+        inside <- colSums(A %*% box > b) == 0
+        expect_true(is.null(r$ray) && r$bound <= r$value && r$value <= min(c %*% box[, inside, drop = FALSE]))
+        outcomes <- union(outcomes, "solved")
+      }
+      expect_true(all(A %*% r$x <= b) && r$value == sum(c * r$x))
+      expect_named(r, c("x", "value", "bound", "ray"))
+    }
+    expect_setequal(outcomes, c("solved", "unbounded"))
+  }
+})
+
+test_that("integer programs: errors", {
+  A <- cbind(u = c(1000003, 0), v = c(1, 999983))
+  e <- error_of(absp_ilp(A, c(7, 4), c(-1000003, -999984), max_steps = 1))
+  expect_s3_class(e, "absp_not_converged")
+  expect_match(conditionMessage(e), "max_steps")
+  expect_named(e$result$x, c("u", "v"))
+  expect_true(all(A %*% e$result$x <= c(7, 4)) && e$result$bound <= e$result$value)
+  # The message is not lost when the results are too large for R: reading them calls the library again.
+  e <- error_of(absp_ilp(t(c("1", "4611686018427387904")), 0, c("-4611686018427387904", "1")))
+  expect_s3_class(e, "absp_unbounded")
+  expect_match(conditionMessage(e), "minimum")
+  expect_type(e$result$ray, "character")
+  for (A in list(rbind(c(1, 2), c(2, 4)), rbind(1, 2))) {
+    for (e in list(error_of(absp_ilp(A, c(1, 1), rep(1, ncol(A)))), error_of(absp_iinequalities(A, c(1, 1))))) {
+      expect_s3_class(e, "absp_dependent_rows")
+      expect_null(e$result)
+    }
+  }
+  expect_error(absp_ilp(t(1:2), 1, 1), "c must have 2 elements")
+  expect_error(absp_ilp(t(1:2), 1:2, 1:2), "b must have 1 elements")
+  expect_error(absp_ilp(t(1:2), 1, c(1, 1.5)), "c must contain integers")
+  expect_error(absp_ilp(t(1:2), 1, 1:2, max_steps = 0), "max_steps")
+})

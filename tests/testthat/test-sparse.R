@@ -161,3 +161,144 @@ test_that("sparse quadratic programming", {
   expect_error(absp_sparse_kkt(I, 1:3, C = rbind(1:3)), "together")
   expect_error(absp_sparse_kkt(I, 1:3, rbind(1:2), 1), "3 columns")
 })
+
+test_that("quasi-Newton update, four methods", {
+  set.seed(5)
+  B <- tridiagonal(50)
+  d <- rnorm(50)
+  d[seq(1, 50, 7)] <- 0
+  y <- drop((B + diag(runif(50))) %*% d)
+  for (method in c("explicit", "least_change", "definite", "general")) {
+    new <- absp_sparse_secant(B, d, y, method)
+    expect_close(new %*% d, y, 1e-12)
+    expect_true(all(new[B == 0] == 0))
+    if (method != "general") expect_identical(new, t(new))
+    if (method == "definite") expect_gt(min(eigen(new, TRUE)$values), 0)
+    skip_if_not_installed("Matrix")
+    for (S in list(Matrix::Matrix(B, sparse = TRUE), as(Matrix::Matrix(B, sparse = TRUE), "generalMatrix"))) {
+      sparse <- absp_sparse_secant(S, d, y, method)
+      expect_s4_class(sparse, "dgCMatrix")
+      expect_identical(unname(as.matrix(sparse)), new)
+    }
+  }
+})
+
+test_that("least-change update, against a constrained problem in the upper triangle", {
+  set.seed(6)
+  n <- 6
+  B <- tridiagonal(n)
+  d <- rnorm(n)
+  y <- rnorm(n)
+  upper <- rbind(cbind(1:n, 1:n), cbind(1:(n - 1), 2:n))
+  equations <- matrix(0, n, nrow(upper))
+  for (k in seq_len(nrow(upper))) {
+    equations[upper[k, 1], k] <- d[upper[k, 2]]
+    equations[upper[k, 2], k] <- d[upper[k, 1]]
+  }
+  weights <- diag(ifelse(upper[, 1] == upper[, 2], 1, 2))
+  change <- absp_kkt(weights, numeric(nrow(upper)), equations, drop(y - B %*% d))$x
+  expect_close((absp_sparse_secant(B, d, y, "least_change") - B)[upper], change, 1e-10)
+})
+
+test_that("quasi-Newton update: rectangular matrix, names, fixed elements, stored zeros", {
+  set.seed(7)
+  B <- sparse_normal(20, 30, 0.4)
+  colnames(B) <- paste0("x", 1:30)
+  d <- rnorm(30)
+  y <- rnorm(20)
+  new <- absp_sparse_secant(B, d, y, "general")
+  expect_close(new %*% d, y, 1e-12)
+  expect_identical(colnames(new), colnames(B))
+
+  skip_if_not_installed("Matrix")
+  # (1, 2) and (2, 1) are stored zeros.
+  B <- Matrix::sparseMatrix(i = c(1, 1, 2, 2, 2, 3, 3), j = c(1, 2, 2, 1, 3, 2, 3), x = c(1, 0, 1, 0, 2, 2, 1))
+  d <- c(1, 0, -2)
+  y <- c(1, 1, -1)
+  new <- absp_sparse_secant(B, d, y)
+  expect_length(new@x, 7)
+  expect_false(new[2, 1] == 0)
+  fixed <- matrix(FALSE, 3, 3)
+  fixed[1, 2] <- fixed[2, 1] <- TRUE
+  for (f in list(fixed, fixed + 0, Matrix::Matrix(fixed, sparse = TRUE))) {
+    new <- absp_sparse_secant(B, d, y, fixed = f)
+    expect_true(new[1, 2] == 0 && new[2, 1] == 0)
+    expect_close(as.matrix(new) %*% d, y, 1e-14)
+  }
+  # Elements given twice are added.
+  twice <- methods::new("dgTMatrix", i = c(0L, 0L, 1L), j = c(0L, 0L, 1L), x = c(1, 2, 4), Dim = c(2L, 2L))
+  expect_equal(unname(as.matrix(absp_sparse_secant(twice, c(1, 1), c(5, 4)))), diag(c(5, 4)))
+})
+
+test_that("quasi-Newton update: errors", {
+  e <- error_of(absp_sparse_secant(diag(2), c(1, 0), c(3, 1)))
+  expect_s3_class(e, "absp_incompatible")
+  expect_match(conditionMessage(e), "row 2 ")
+  expect_equal(e$result[1, 1], 3)
+  e <- error_of(absp_sparse_secant(diag(2), c(1, 1), c(1, -3), "definite"))
+  expect_s3_class(e, "absp_not_positive_definite")
+  expect_equal(e$result, diag(c(1, -3)))
+  expect_error(absp_sparse_secant(rbind(1:2, 3:4), c(1, 1), c(1, 1)), "symmetric")
+  expect_error(absp_sparse_secant(t(1:2), c(1, 1), 1), "square")
+  expect_error(absp_sparse_secant(diag(2), c(1, 1), c(1, 1), "bfgs"), "method must be one of")
+  expect_error(absp_sparse_secant(diag(2), c(1, 1), c(1, 1), fixed = matrix(1)), "size of B")
+  expect_error(absp_sparse_secant(diag(2), 1, c(1, 1)), "d must have 2 elements")
+})
+
+engval <- function(x) {
+  n <- length(x)
+  t <- x[-n]^2 + x[-1]^2
+  sum(t^2 - 4 * x[-n] + 3)
+}
+engval_gradient <- function(x) {
+  n <- length(x)
+  t <- x[-n]^2 + x[-1]^2
+  c(4 * t * x[-n] - 4, 0) + c(0, 4 * t * x[-1])
+}
+
+test_that("minimum of a function with a sparse Hessian", {
+  n <- 200
+  x0 <- rep(2, n)
+  names(x0) <- paste0("x", 1:n)
+  pattern <- abs(outer(1:n, 1:n, "-")) == 1 # without the diagonal
+  for (method in c("explicit", "least_change", "differences")) {
+    calls <- 0
+    counted <- function(x) {
+      calls <<- calls + 1
+      engval(x)
+    }
+    r <- absp_sparse_minimize(counted, x0, engval_gradient, pattern, method)
+    expect_equal(r$evaluations, calls)
+    expect_identical(r$value, engval(r$x))
+    expect_named(r$x, names(x0))
+    expect_identical(unname(r$gradient), unname(engval_gradient(r$x)))
+    expect_lte(max(abs(r$gradient)), 1e-7 * max(abs(engval_gradient(x0))))
+    if (requireNamespace("Matrix", quietly = TRUE)) {
+      sparse <- Matrix::bandSparse(n, k = c(-1, 1)) # a pattern without values
+      expect_identical(absp_sparse_minimize(engval, x0, engval_gradient, sparse, method)$x, r$x)
+    }
+  }
+})
+
+test_that("minimum with a sparse Hessian: errors", {
+  x0 <- rep(2, 20)
+  pattern <- abs(outer(1:20, 1:20, "-")) <= 1
+  e <- error_of(absp_sparse_minimize(engval, x0, engval_gradient, pattern, max_iter = 2))
+  expect_s3_class(e, "absp_not_converged")
+  expect_match(conditionMessage(e), "max_iter")
+  expect_lt(e$result$value, engval(x0))
+  # No minimum.
+  expect_error(absp_sparse_minimize(sum, x0, function(x) 0 * x + 1, pattern), class = "absp_not_converged")
+  broken <- function(x) stop("mine")
+  expect_error(absp_sparse_minimize(broken, x0, engval_gradient, pattern), "mine")
+  expect_error(absp_sparse_minimize(engval, x0, broken, pattern), "mine")
+  expect_error(absp_sparse_minimize(engval, x0, engval_gradient, diag(3)), "20 rows and columns")
+  expect_error(absp_sparse_minimize(engval, x0, engval_gradient, upper.tri(diag(20))), "symmetric")
+  expect_error(absp_sparse_minimize(engval, x0, engval_gradient, pattern, "definite"), "method must be one of")
+  undefined <- function(x) if (all(x > 0)) sum(x - log(x)) else NaN
+  slope <- function(x) {
+    stopifnot(x > 0)
+    1 - 1 / x
+  }
+  expect_close(absp_sparse_minimize(undefined, rep(10, 20), slope, pattern)$x, 1, 1e-6)
+})

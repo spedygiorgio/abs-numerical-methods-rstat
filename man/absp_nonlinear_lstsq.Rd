@@ -26,7 +26,8 @@ receives.}
 Give at most one of \code{jacobian} and \code{jvp}; with neither, derivatives are replaced by differences.}
 
 \item{method}{\code{"predicted"} takes each column of the derivatives at the point already improved by the previous
-ones, and \code{"refreshed"} adds an evaluation per column, for problems with large residuals. Both therefore call
+ones, and \code{"refreshed"} adds an evaluation per column, for problems with large residuals. \code{"columns"} is as
+\code{"predicted"}, but it computes \code{f} too at each of those points (Spedicato and Huang 1992). These three therefore call
 \code{jacobian} \code{n} times or more per iteration, while \code{"gauss_newton"} (Levenberg-Marquardt) calls it once: if the whole
 matrix is expensive, use \code{jvp} or \code{"gauss_newton"}.}
 

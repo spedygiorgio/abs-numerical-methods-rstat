@@ -5,21 +5,20 @@
 // ================================================================================================
 // SOURCES, AND WHAT IS OUR OWN DERIVATION
 // ================================================================================================
-// The method was introduced by
-//   [H92]  Z. Huang, "A class of ABS methods for nonlinear least squares problems", report DMSIA
-//          3/92, Bergamo (then Ricerca Operativa), and
 //   [SH92] E. Spedicato, Z. Huang, "An orthogonally scaled ABS method for nonlinear least squares
-//          problems", Optim. Methods Softw. 1 (1992) 233-242,
-// and tested by S. Giudici (dissertation, Bergamo 1993).  WE HAVE NONE OF THESE TEXTS.  What we
-// have is one paragraph of Spedicato and Xia (NATO ASI 434, 1994, ch. 11, sec. 6), which says:
-//   * the orthogonally scaled subclass applies "naturally" to overdetermined nonlinear systems;
-//   * it converges locally to a minimiser of f^T f, Q-linearly if F(x*) > 0 and Q-quadratically if
-//     F(x*) = 0;
-//   * [SH92] is a modification of the implicit QR algorithm with reduced computational complexity;
-//   * it is "extremely fast when it converges, usually outperforming the pure Gauss-Newton method".
-// The algorithms below are therefore REBUILT from the definition of the class.  They have all the
-// stated properties (checked in tests/test_nonlinear_least_squares.cpp), but the formulas, the
-// convergence condition and the damping are ours, and may differ in detail from the 1992 papers.
+//          problems", Optim. Methods Softw. 1 (1992) 233-242.  Its Algorithm QR-LSQ is the variant
+//          `Columns` below, without damping: the test compares them iterate by iterate.  The paper
+//          proves that it converges locally to a minimiser of f^T f, Q-linearly if F(x*) is small and
+//          Q-quadratically if F(x*) = 0.
+//   [H92]  Z. Huang, "A class of ABS methods for nonlinear least squares problems", report DMSIA
+//          3/92, Bergamo (then Ricerca Operativa), and the experiments of S. Giudici (dissertation,
+//          Bergamo 1993).  WE HAVE NEITHER OF THEM.  Spedicato and Xia (NATO ASI 434, 1994, ch. 11,
+//          sec. 6) report that the method is "extremely fast when it converges, usually
+//          outperforming the pure Gauss-Newton method".
+// This file was first written from the definition of the class alone, before we had [SH92]; the paper
+// confirmed the formulas.  [SH92] uses the classical Gram-Schmidt process and advises the modified or
+// the reorthogonalised one for accuracy: here it is the modified one, repeated.
+// The other variants, the local convergence condition, the damping and the term S are ours.
 //
 // ================================================================================================
 // FROM GAUSS-NEWTON TO THE ABS SWEEP
@@ -64,7 +63,7 @@
 //   It is the reference: same code, same stopping rules, only the evaluation points change.
 // * Full is the class exactly as written above.  It is far too expensive in practice; it is here
 //   because the cheaper variants must be compared with something.
-// * Columns is the implicit QR version with REDUCED COMPLEXITY.  p_i = H_i^T e_i has nonzeros only
+// * Columns is Algorithm QR-LSQ of [SH92], the implicit QR version with REDUCED COMPLEXITY.  p_i = H_i^T e_i has nonzeros only
 //   in positions 1..i, so column i of J is first needed at step i: it is evaluated once, at y_i.
 //   The whole sweep is then the linear implicit QR algorithm applied to the matrix whose i-th
 //   column is J(y_i) e_i, just as the rows are a_i(y_i) in the nonlinear class for F(x) = 0.

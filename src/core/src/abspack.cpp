@@ -17,6 +17,7 @@
 
 #include "absla/diophantine.hpp"
 #include "absla/incremental.hpp"
+#include "absla/integer_inequalities.hpp"
 #include "absla/kkt.hpp"
 #include "absla/limited_memory.hpp"
 #include "absla/linear_inequalities.hpp"
@@ -214,7 +215,12 @@ absla::IntegerMatrix integer_rows(Int m, Int n, const int64_t* A, Int lda) {
         for (Int i = 0; i < m; ++i) R(i, j) = absla::BigInt(static_cast<long long>(A[i + j * lda]));
     return R;
 }
-// The checks common to the two integer functions, whose first four arguments are the same.
+absla::IntegerVector integer_column(const int64_t* v, Int n) {
+    absla::IntegerVector r;
+    for (Int i = 0; i < n; ++i) r.push_back(absla::BigInt(static_cast<long long>(v[i])));
+    return r;
+}
+// The checks common to the integer functions, whose first four arguments are the same.
 void check_integer_matrix(Int m, Int n, const int64_t* A, Int lda) {
     require(m >= 0, 1, "m must be >= 0");
     require(n >= 0, 2, "n must be >= 0");
@@ -256,6 +262,7 @@ const char* absp_status_string(int status) {
         case ABSP_TOO_LARGE: return "a result does not fit in 64 bits";
         case ABSP_STOPPED: return "a function supplied by the caller asked to stop";
         case ABSP_UNBOUNDED: return "the objective has no minimum";
+        case ABSP_DEPENDENT_ROWS: return "the rows of A are linearly dependent";
         case ABSP_NO_MEMORY: return "not enough memory";
         case ABSP_INTERNAL: return "internal error";
         default: return status < 0 && status > ABSP_NO_MEMORY ? "invalid argument" : "unknown status";
@@ -755,9 +762,7 @@ int absp_isolve(absp_int m, absp_int n, const int64_t* A, absp_int lda, const in
         check_integer_matrix(m, n, A, lda);
         require(b != nullptr || m == 0, 5, "b is NULL");
         const absla::DiophantineOptions opt = reduction_options(reduction, 6);
-        absla::IntegerVector rhs;
-        for (Int i = 0; i < m; ++i) rhs.push_back(absla::BigInt(static_cast<long long>(b[i])));
-        absla::DiophantineResult r = absla::solve_diophantine(integer_rows(m, n, A, lda), rhs, opt);
+        absla::DiophantineResult r = absla::solve_diophantine(integer_rows(m, n, A, lda), integer_column(b, m), opt);
 
         using Status = absla::DiophantineStatus;
         const bool solved = r.status == Status::Solved;
@@ -794,6 +799,88 @@ int absp_ihermite(absp_int m, absp_int n, const int64_t* A, absp_int lda, int re
         if (rank) *rank = Int(f.rank);
         if (pivot_rows) std::copy(f.pivot_rows.begin(), f.pivot_rows.end(), pivot_rows);
         return ABSP_OK;
+    });
+}
+
+int absp_iinequalities(absp_int m, absp_int n, const int64_t* A, absp_int lda, const int64_t* b, int reduction,
+                       absp_int max_points, absp_integers** X, absp_integers** M, absp_integers** N, int* complete) {
+    return guarded([&] {
+        check_integer_matrix(m, n, A, lda);
+        require(b != nullptr || m == 0, 5, "b is NULL");
+        const absla::DiophantineOptions opt = reduction_options(reduction, 6);
+        require(max_points >= 1, 7, "max_points must be >= 1");
+        absla::IntegerPolyhedron s;
+        if (m <= n) s = absla::solve_integer_inequalities(integer_rows(m, n, A, lda), integer_column(b, m), opt);
+        std::unique_ptr<absp_integers> points, steps, basis;
+        bool all = false;
+        if (s.full_rank) {
+            all = s.cell_points <= absla::BigInt(static_cast<long long>(max_points));
+            if (X) {
+                std::vector<absla::IntegerVector> columns;
+                if (all) {
+                    s.for_each_cell_point([&](const absla::IntegerVector& x) { return columns.push_back(x), true; });
+                } else {
+                    columns.push_back(s.point);
+                }
+                absla::IntegerMatrix T(static_cast<std::size_t>(n), columns.size());
+                for (std::size_t j = 0; j < columns.size(); ++j)
+                    for (std::size_t i = 0; i < T.rows; ++i) T(i, j) = std::move(columns[j][i]);
+                points = make_integers(std::move(T));
+            }
+            if (M) steps = make_integers(std::move(s.M));
+            if (N) basis = make_integers(absla::transpose(s.null_space));
+        }
+        if (X) *X = points.release();
+        if (M) *M = steps.release();
+        if (N) *N = basis.release();
+        if (complete) *complete = all;
+        return s.full_rank ? ABSP_OK : ABSP_DEPENDENT_ROWS;
+    });
+}
+
+int absp_ilp(absp_int m, absp_int n, const int64_t* c, const int64_t* A, absp_int lda, const int64_t* b, absp_int max_steps,
+             absp_integers** x, absp_integers** value, absp_integers** ray, absp_integers** bound) {
+    return guarded([&] {
+        require(m >= 0, 1, "m must be >= 0");
+        require(n >= 0, 2, "n must be >= 0");
+        require(c != nullptr || n == 0, 3, "c is NULL");
+        require(A != nullptr || m == 0 || n == 0, 4, "A is NULL");
+        check_ld(lda, m, 5, "lda must be >= max(1,m)");
+        require(b != nullptr || m == 0, 6, "b is NULL");
+        using Status = absla::IntegerLpStatus;
+        absla::IntegerLpResult r;
+        if (m <= n) {
+            absla::IntegerVector minus = integer_column(c, n);          // the core maximises
+            for (absla::BigInt& t : minus) t = -t;
+            absla::IntegerLpOptions opt;
+            if (max_steps > 0) {
+                opt.max_nodes = max_steps;
+                // The table takes two steps per element and inequality.
+                opt.max_group = std::min<std::int64_t>(opt.max_group, max_steps / std::max<Int>(1, 2 * m));
+            }
+            r = absla::solve_integer_lp(minus, integer_rows(m, n, A, lda), integer_column(b, m), opt);
+        }
+        const bool found = r.status != Status::RankDeficient, unbounded = r.status == Status::Unbounded;
+        const auto column = [](absla::IntegerVector v) {
+            absla::IntegerMatrix C(v.size(), 1);
+            C.data = std::move(v);
+            return make_integers(std::move(C));
+        };
+        std::unique_ptr<absp_integers> point, best, direction, limit;
+        if (found && x) point = column(std::move(r.x));
+        if (found && value) best = column({-r.value});
+        if (unbounded && ray) direction = column(std::move(r.ray));
+        if (found && !unbounded && bound) limit = column({-r.bound});
+        if (x) *x = point.release();
+        if (value) *value = best.release();
+        if (ray) *ray = direction.release();
+        if (bound) *bound = limit.release();
+        switch (r.status) {
+            case Status::Optimal: return ABSP_OK;
+            case Status::Unbounded: return ABSP_UNBOUNDED;
+            case Status::RankDeficient: return ABSP_DEPENDENT_ROWS;
+            default: throw Problem{ABSP_NOT_CONVERGED, "max_steps reached: x satisfies the inequalities but may not be optimal"};
+        }
     });
 }
 

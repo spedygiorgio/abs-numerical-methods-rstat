@@ -125,7 +125,7 @@ model_derivatives <- function(p) cbind(exp(p[2] * times), p[1] * times * exp(p[2
 test_that("nonlinear least squares", {
   # The usual tolerance of nls(): with a smaller one its approximate derivatives may stop it before the end.
   best <- unname(coef(nls(data_points ~ a * exp(b * times), start = list(a = 2, b = 1))))
-  for (method in c("predicted", "refreshed", "gauss_newton")) {
+  for (method in c("predicted", "refreshed", "columns", "gauss_newton")) {
     results <- list(
       absp_nonlinear_lstsq(model_residuals, c(1, 1), method = method),
       absp_nonlinear_lstsq(model_residuals, c(1, 1), model_derivatives, method = method),

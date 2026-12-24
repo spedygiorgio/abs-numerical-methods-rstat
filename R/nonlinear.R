@@ -91,7 +91,8 @@ absp_nonlinear <- function(f, x0, jacobian = NULL, method = "implicit_lu", compo
 #' @param jvp Function: `jvp(x, d)` returns the product of that matrix and the vector `d`, without computing the matrix.
 #'   Give at most one of `jacobian` and `jvp`; with neither, derivatives are replaced by differences.
 #' @param method `"predicted"` takes each column of the derivatives at the point already improved by the previous
-#'   ones, and `"refreshed"` adds an evaluation per column, for problems with large residuals. Both therefore call
+#'   ones, and `"refreshed"` adds an evaluation per column, for problems with large residuals. `"columns"` is as
+#'   `"predicted"`, but it computes `f` too at each of those points (Spedicato and Huang 1992). These three therefore call
 #'   `jacobian` `n` times or more per iteration, while `"gauss_newton"` (Levenberg-Marquardt) calls it once: if the whole
 #'   matrix is expensive, use `jvp` or `"gauss_newton"`.
 #' @param tol The point is stationary when the cosine of the angle between `f` and each direction tried is below
@@ -141,7 +142,8 @@ absp_nonlinear_lstsq <- function(f, x0, jacobian = NULL, jvp = NULL, method = "p
     as.double(J %*% d)
   }
   answer <- .Call(
-    bind_nonlinear_lstsq, as_choice(method, c("predicted", "refreshed", "gauss_newton"), "method"), m, residual,
+    bind_nonlinear_lstsq, as_choice(method, c("predicted", "refreshed", "gauss_newton", "columns"), "method"), m,
+    residual,
     !is.null(jacobian) || !is.null(jvp), start$x, as_positive(tol), as_count(max_iter, "max_iter")
   )
   result <- list(
@@ -220,5 +222,76 @@ absp_minimize <- function(f, x0, gradient = NULL, A = NULL, b = NULL, C = NULL, 
     iterations = answer$iterations, evaluations = answer$evaluations
   )
   check_status(answer, if (answer$status != 1L) result) # without a feasible point there is nothing to return
+  result
+}
+
+#' Minimum of a function of many unknowns with a sparse Hessian
+#'
+#' Minimises `f(x)`, a smooth function of `n` unknowns without constraints, when most elements of its Hessian are known to be
+#' zero, by a trust-region method. Each step costs a few products with a sparse matrix, so tens of thousands of
+#' unknowns are possible. The point found is stationary, usually a *local* minimum. With few unknowns, or with constraints, use
+#' [absp_minimize()].
+#'
+#' If `f` is not defined at a point it may return `NaN`: the step is then shortened, and `gradient` is not called there.
+#'
+#' @inheritParams absp_minimize
+#' @param x0 Starting point, a vector of `n` elements. Its names, if any, are also given to the `x` that `f` receives.
+#' @param gradient Function: `gradient(x)` returns the `n` derivatives.
+#' @param pattern Which elements of the Hessian can be different from zero, an `n` x `n` matrix: those stored in a sparse matrix
+#'   of the package Matrix, or those different from zero in an ordinary one. The values do not matter. The diagonal is added if
+#'   missing.
+#' @param method How the Hessian is approximated. `"explicit"` and `"least_change"` correct it at each iteration as
+#'   [absp_sparse_secant()], with one gradient. `"differences"` needs fewer iterations and, at each of them, as many gradients
+#'   more as the pattern requires (3 if tridiagonal): it is convenient when gradients are cheap.
+#' @param tol The point is stationary when the largest derivative is at most `tol` times that at `x0`, or `tol` if the latter
+#'   is below 1.
+#' @param max_iter Largest number of iterations. The default, `NULL`, is 1000.
+#' @return A list with elements
+#'   \item{x}{the minimiser}
+#'   \item{value}{`f(x)`}
+#'   \item{gradient}{the derivatives at `x`}
+#'   \item{iterations}{iterations performed}
+#'   \item{evaluations}{calls of `f` and `gradient`}
+#' @section Errors:
+#' `absp_not_converged`: the `result` of the error is the best point found, and the message says why the method stopped; also
+#' when `f` has no minimum. See [absp_errors]. An error raised by `f` or `gradient` reaches the caller unchanged.
+#' @examplesIf requireNamespace("Matrix", quietly = TRUE)
+#' # Broyden's tridiagonal function in 1000 unknowns, whose minimum is 0
+#' n <- 1000
+#' r <- function(x) (3 - 2 * x) * x - c(0, x[-n]) - 2 * c(x[-1], 0) + 1
+#' f <- function(x) sum(r(x)^2)
+#' gradient <- function(x) {
+#'   v <- r(x)
+#'   2 * ((3 - 4 * x) * v - c(v[-1], 0) - 2 * c(0, v[-n]))
+#' }
+#' pattern <- Matrix::bandSparse(n, k = -2:2) # each term contains three consecutive unknowns
+#' result <- absp_sparse_minimize(f, rep(-1, n), gradient, pattern)
+#' result$value
+#' result$evaluations
+#' @export
+absp_sparse_minimize <- function(f, x0, gradient, pattern, method = "explicit", tol = 1e-7, max_iter = NULL) {
+  as_function(f, "f")
+  as_function(gradient, "gradient")
+  start <- as_start(x0)
+  n <- length(start$x)
+  # "definite" and "general" are not for this function, but the library counts them.
+  hessians <- c(explicit = 0L, least_change = 1L, differences = 4L)
+  code <- hessians[[as_choice(method, names(hessians), "method") + 1L]]
+  pattern <- as_rows(pattern, "pattern")
+  if (pattern$m != n || pattern$n != n) wrong("pattern must have %d rows and columns, not %d x %d", n, pattern$m, pattern$n)
+  value <- function(x, unused) {
+    names(x) <- start$names
+    as_values(f(x), "f", 1L)
+  }
+  slope <- function(x, unused) {
+    names(x) <- start$names
+    as_values(gradient(x), "gradient", n)
+  }
+  answer <- .Call(bind_sparse_minimize, code, pattern, value, slope, start$x, as_positive(tol), as_limit(max_iter))
+  result <- list(
+    x = with_names(answer$x, start$names), value = answer$value, gradient = with_names(answer$gradient, start$names),
+    iterations = answer$iterations, evaluations = answer$evaluations
+  )
+  check_status(answer, result)
   result
 }
