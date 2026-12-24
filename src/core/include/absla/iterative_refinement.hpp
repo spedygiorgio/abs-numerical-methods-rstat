@@ -61,6 +61,7 @@
 //   the roles of the two unknowns exchanged.  One function solves both.
 // =============================================================================================
 #pragma once
+#include <algorithm>
 #include <limits>
 #include <random>
 #include <string>
@@ -97,7 +98,7 @@ struct RefinedResult {
     FactorPrecision factors = FactorPrecision::Single;   // precision that produced x
     std::size_t gmres_iterations = 0;                    // iterations of GMRES, also if they were not enough
     bool gmres = false;                                  // x was obtained with GMRES
-    // ||d|| / ||x|| of each correction, for the precision that produced x.  corrections[0] is a good ESTIMATE OF
+    // Relative size of each correction (detail::relative_change), for the precision that produced x.  corrections[0] is a good ESTIMATE OF
     // THE ERROR of the solution before refinement; their ratio estimates eps_f cond(A).
     Vector corrections;
     std::vector<std::size_t> dependent_rows;             // solve_refined: equations not used
@@ -277,24 +278,59 @@ private:
     std::vector<Real> a_, p_, s_;      // step t: t elements of the equation and of p_t on the pivots; s_t
 };
 
-// The iteration common to all the cases.  correction(d) computes d for the present x; apply(d) changes x.
-// `x` is the vector being refined.  Returns true if it converged.
+// Size of a correction d of x, relative to x.
+//   When the columns of A have been scaled, x is not the vector that the user receives: that one is x_j units_j.  An unknown
+// negligible in the first can be the largest in the second, and with ||d|| / ||x|| alone nobody would see that it
+// is still wrong.  Hence two sizes: one for the vector of the computations, one for that of the user.
+struct RelativeChange {
+    double scaled = 0, given = 0;     // ||d|| / ||x|| with the scaled unknowns and with those of the user
+    double given_size = 0;            // the numerator of `given`, apart from a constant factor
+    double largest() const { return std::max(scaled, given); }
+};
+inline RelativeChange relative_change(const Vector& d, const Vector& x, const Vector& units = {}) {
+    const auto ratio = [](double nd, double nx) { return nd == 0.0 ? 0.0 : nd / nx; };
+    RelativeChange out;
+    out.given_size = norm(d);
+    out.scaled = out.given = ratio(out.given_size, norm(x));
+    if (!units.empty()) {
+        const double largest = *std::max_element(units.begin(), units.end());     // divided by it, nothing can overflow
+        Vector du(d.size()), xu(x.size());
+        for (std::size_t j = 0; j < d.size(); ++j) {
+            const double u = units[j] / largest;
+            du[j] = d[j] * u;
+            xu[j] = x[j] * u;
+        }
+        out.given_size = norm(du);
+        out.given = ratio(out.given_size, norm(xu));
+    }
+    return out;
+}
+
+// The iteration common to all the cases.  correction() computes the correction d of the present x and returns its relative
+// size; apply() adds d to x.  Returns true if it converged.
 template <class Correction, class Apply>
-bool refine_loop(const RefinedOptions& opt, const Vector& x, Vector& history, std::size_t& iterations,
-                 Correction&& correction, Apply&& apply) {
-    double previous = 1.0;
+bool refine_loop(const RefinedOptions& opt, Vector& history, std::size_t& iterations, Correction&& correction, Apply&& apply) {
+    // The corrections must decrease quickly.  If not, cond(A) is too large for these factors, unless they are already at the
+    // level of rounding: then the last x is as good as it can be.
+    //   `scaled` is the one that tells if the method works.  An unknown hidden by the scaling can be wrong in all its digits as
+    // long as the others are not settled, because it depends on their last digits: only then must `given` decrease too.
+    // Its numerator is compared, not the ratio, because meanwhile x can change completely.
+    constexpr double rounding = 1e-14;
+    RelativeChange previous{1.0, 1.0, std::numeric_limits<double>::infinity()};
     for (std::size_t k = 0; k < opt.max_iter; ++k) {
-        const double size = norm(x), change = correction();
+        const RelativeChange now = correction();
         ++iterations;
-        if (change == 0.0) { history.push_back(0.0); return true; }
-        const double relative = change / size;
-        // The corrections must decrease quickly.  If not, cond(A) is too large for these factors, unless they are
-        // already at the level of rounding: then the last x is as good as it can be.
-        if (!(relative <= 0.5 * previous)) return k > 0 && previous <= 1e-14;
-        history.push_back(relative);
+        if (now.largest() == 0.0) { history.push_back(0.0); return true; }
+        if (!std::isfinite(now.given)) return false;
+        if (!(now.scaled <= 0.5 * previous.scaled)) {
+            if (k == 0 || !(previous.scaled <= rounding)) return false;
+            if (!(now.given_size <= 0.5 * previous.given_size)) return previous.given <= rounding;
+            if (!(now.scaled <= rounding)) return false;
+        }
+        history.push_back(now.largest());
         apply();
-        if (relative <= opt.tol) return true;
-        previous = relative;
+        if (now.largest() <= opt.tol) return true;
+        previous = now;
     }
     return false;
 }
@@ -410,10 +446,10 @@ RefinedResult solve_refined_with(const Matrix& A, const Vector& b, const Refined
         }
     };
     const auto refine = [&](const RefinedOptions& how, const Vector& rhs, Vector& x, Vector& history, std::size_t& iterations) {
-        return refine_loop(how, x, history, iterations, [&] {
+        return refine_loop(how, history, iterations, [&] {
             residual(rhs, x);
             d = f.solve(r);
-            return norm(d);
+            return relative_change(d, x);
         }, [&] { for (std::size_t j = 0; j < d.size(); ++j) x[j] += d[j]; });
     };
     if (!f.doubtful) out.converged = refine(opt, b, out.x, out.corrections, out.iterations);
@@ -448,13 +484,15 @@ RefinedResult solve_refined_with(const Matrix& A, const Vector& b, const Refined
     if (out.converged || gmres_limit == 0 || out.rank < A.cols) return out;
 
     // The same iteration, with the corrections computed by GMRES.
+    constexpr double infinite = std::numeric_limits<double>::infinity();      // correction not found: the iteration stops
     std::size_t left = gmres_limit;
     if (safely_regular(A, f, left)) {
         out.corrections.clear();
         // The solution with the factors alone can be wrong in all its digits: the first x also comes from GMRES.
-        out.gmres = preconditioned_gmres(A, f, b, 1e-6, left, out.x) && refine_loop(opt, out.x, out.corrections, out.iterations, [&] {
+        out.gmres = preconditioned_gmres(A, f, b, 1e-6, left, out.x) && refine_loop(opt, out.corrections, out.iterations, [&] {
             residual(b, out.x);
-            return preconditioned_gmres(A, f, r, 1e-6, left, d) ? norm(d) : std::numeric_limits<double>::infinity();
+            return preconditioned_gmres(A, f, r, 1e-6, left, d) ? relative_change(d, out.x)
+                                                                   : RelativeChange{infinite, infinite, infinite};
         }, [&] { for (std::size_t j = 0; j < d.size(); ++j) out.x[j] += d[j]; });
         out.converged = out.gmres;
     }
@@ -465,9 +503,9 @@ RefinedResult solve_refined_with(const Matrix& A, const Vector& b, const Refined
 // Refines the solution (r, x) of   r + M x = b,   M^T r = c,   where the rows of B are the columns of M.
 //   tall (m >= n):  M = A,    c = 0:  x is the least-squares solution and r its residual;
 //   otherwise       M = A^T,  b = 0:  r is the solution of minimum norm.
-// `rhs` is the one of b, c that is not zero.
+// `rhs` is the one of b, c that is not zero.  units: the scaling of the unknowns, see relative_change (tall only).
 template <class Real>
-RefinedResult least_squares_refined_with(const Matrix& B, const Vector& rhs, bool tall, const RefinedOptions& opt) {
+RefinedResult least_squares_refined_with(const Matrix& B, const Vector& rhs, bool tall, const Vector& units, const RefinedOptions& opt) {
     RefinedResult out;
     const RowQr<Real> qr(B, opt.dep_tol);
     out.rank = qr.rank;
@@ -478,7 +516,7 @@ RefinedResult least_squares_refined_with(const Matrix& B, const Vector& rhs, boo
     Vector x, r, f(m), g(n), dx, dr;
     qr.augmented(b, c, x, r);
     Vector& wanted = tall ? x : r;
-    out.converged = refine_loop(opt, wanted, out.corrections, out.iterations, [&] {
+    out.converged = refine_loop(opt, out.corrections, out.iterations, [&] {
         std::vector<TwofoldSum> s(m);                      // f = b - r - M x,   g = c - M^T r
         for (std::size_t i = 0; i < m; ++i) s[i].add(b[i]), s[i].add(-r[i]);
         for (std::size_t j = 0; j < n; ++j) {
@@ -493,7 +531,7 @@ RefinedResult least_squares_refined_with(const Matrix& B, const Vector& rhs, boo
         }
         for (std::size_t i = 0; i < m; ++i) f[i] = s[i].result();
         qr.augmented(f, g, dx, dr);
-        return norm(tall ? dx : dr);
+        return tall ? relative_change(dx, x, units) : relative_change(dr, r);
     }, [&] {
         for (std::size_t j = 0; j < n; ++j) x[j] += dx[j];
         for (std::size_t i = 0; i < m; ++i) r[i] += dr[i];
@@ -565,8 +603,8 @@ inline RefinedResult least_squares_refined(const Matrix& A, const Vector& b, Ref
     const double g = tall ? detail::scale_to_one(norm(b)) : 1.0;
     for (std::size_t i = 0; i < c.size(); ++i) c[i] *= tall ? g : f[i];
     RefinedResult out = detail::with_fallback(opt, [&](FactorPrecision p) {
-        return p == FactorPrecision::Single ? detail::least_squares_refined_with<float>(B, c, tall, opt)
-                                            : detail::least_squares_refined_with<double>(B, c, tall, opt);
+        return p == FactorPrecision::Single ? detail::least_squares_refined_with<float>(B, c, tall, f, opt)
+                                            : detail::least_squares_refined_with<double>(B, c, tall, f, opt);
     });
     if (tall && !out.x.empty())
         for (std::size_t j = 0; j < out.x.size(); ++j) out.x[j] = out.x[j] * f[j] / g;

@@ -21,6 +21,10 @@
  *                          absp_dstochastic, absp_dqp, absp_dfeasible, absp_dsparse_*).  Smaller values
  *                          suit matrices known to have full rank with a condition number above 1e12;
  *                          on the others rounding errors may then be taken for new equations.
+ *                          With the default, absp_dsolve and absp_dnullspace also keep an equation whose new
+ *                          part is small only because of the units of the unknowns, and check the doubtful
+ *                          equations again at the end (docs/ROBUSTNESS.md).
+ *                          A value >= 0 is applied exactly as described above.
  *                 res_tol  a dependent equation a'x = beta counts as satisfied when
  *                          |a'x - beta| <= res_tol (|beta| + ||a|| ||x||).  Default 1e-8.
  *   Overflow    data near the limits of double precision are accepted; a solution that does not fit in
@@ -138,7 +142,7 @@ ABSP_API int absp_dlstsq(absp_int m, absp_int n, absp_int nrhs,
  * condition number of about 1e14.  Square systems are the case m = n; if m < n, X has minimum norm.
  *   dep_tol  negative: about 1e-14, much less than elsewhere, because here A is supposed of full rank.
  *   change   (nrhs elements, may be NULL) receives the first relative correction ||d|| / ||x|| of each column:
- *            an estimate of the error of the solution without refinement.
+ *            an estimate of the error of the solution without refinement.  About 1: no correct digit without it.
  * ABSP_NOT_CONVERGED: A is not of full rank (X is then the one of absp_dlstsq and change is NaN) or is too ill
  *   conditioned; X has the accuracy of an ordinary method. */
 ABSP_API int absp_dlstsq_refined(absp_int m, absp_int n, absp_int nrhs,
@@ -236,8 +240,9 @@ ABSP_API int absp_dkkt(absp_int n, absp_int k,
  *   u may be NULL (no upper bounds) and may contain +infinity; its values must be positive.
  *   tol <= 0 means 1e-8 (relative infeasibility and gap); max_iter <= 0 means 100.
  *   y (m multipliers), objective and iterations may be NULL.
- * ABSP_NOT_CONVERGED: x and y are the best point found.  Before 2.2.0 infeasible and unbounded problems
- *   ended here too.
+ * ABSP_NOT_CONVERGED: x and y are the best point found, or NaN if there is none, for example when a bound
+ *   is so small with respect to the other data that it vanishes when they are scaled.  Before 2.2.0
+ *   infeasible and unbounded problems ended here too.
  * ABSP_INCOMPATIBLE: no x satisfies the constraints.  y proves it: let g = A'y and s = sum of
  *   u_j max(g_j, 0) over the finite u_j; then g_j <= 0 where there is no upper bound and b'y - s = 1,
  *   while a solution x would give b'y = g'x <= s.  x is NaN, objective +infinity.
@@ -308,8 +313,11 @@ enum {
  *   is, also its standard deviation is below sd_tol times the size of the terms.  Default 1e-6.
  *   Memory and time grow as n^2 and n^2 m.
  * ABSP_INCOMPATIBLE: no solution (for example dependent rows of A with independent entries of b).
- * ABSP_NOT_POSITIVE_DEFINITE: x1_cov is not positive semidefinite (only partly detected).  In both
- *   cases x, x_cov and G are set to NaN. */
+ * ABSP_NOT_POSITIVE_DEFINITE: x1_cov is not positive semidefinite (only partly detected).
+ * ABSP_NOT_CONVERGED: no answer, because numbers at the limits of double precision spoiled a step.
+ *   In these three cases x, x_cov and G are set to NaN.
+ *   dep_tol below 2e-14 (2e-14 n with ABSP_STOCH_CONDITIONAL) counts as that value: what is left of a
+ *   dependent equation is of that size, and the method cannot divide by it. */
 ABSP_API int absp_dstochastic(int kind, absp_int m, absp_int n, const double *A, absp_int lda,
                               const double *b_mean, const double *b_cov, absp_int ldb_cov,
                               const double *x1_mean, const double *x1_cov, absp_int ldx1_cov,
