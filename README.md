@@ -62,7 +62,7 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 | `absp_lp(A, b, c, upper)` | minimise `c'x` with `A x = b`, `0 <= x <= upper` | `x, y, objective, iterations` |
 | `absp_stochastic(A, b, b_cov)` | mean and covariance of the solution when `b` is random; also conditioning of a normal law on `A x = b` | `x, cov, G, rank` |
 | `absp_sparse_solve(A, b)` | `A x = b`, sparse `A` (package Matrix) of any shape and rank | `x, rank` |
-| `absp_krylov(A, b, method)` | iterative: `"cg"`, `"gmres"`, `"lsqr"`, `"craig"` and the ABS forms `"abs-cg"`...; `A` may be a function | `x, iterations, residual, history` |
+| `absp_krylov(A, b, method)` | iterative: `"cg"`, `"gmres"`, `"lsqr"`, `"craig"` and the ABS forms `"abs-cg"`...; `"fridman"` for symmetric indefinite matrices, `"bicg"`; `A` may be a function | `x, iterations, residual, history` |
 | `absp_sparse_kkt(G, g, C, c)` | as `absp_kkt`, for sparse matrices and few constraints | `x, multipliers, rank, iterations` |
 | `absp_minimize(f, x0, gradient, A, b, C, d)` | minimise a smooth `f(x)` with `A x = b`, `C x <= d`; gradient optional | `x, y, z, value, iterations, evaluations` |
 | `absp_sparse_minimize(f, x0, gradient, pattern)` | minimise a smooth `f(x)` of many unknowns, without constraints, whose Hessian has the given pattern | `x, value, gradient, iterations, evaluations` |

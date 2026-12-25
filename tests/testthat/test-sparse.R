@@ -70,13 +70,14 @@ test_that("sparse systems: names, empty matrices and errors", {
   expect_error(absp_sparse_solve(matrix(NaN), 1), "A contains NA")
 })
 
-methods_of_krylov <- c("cg", "gmres", "lsqr", "craig", "abs-cg", "abs-gmres", "abs-lsqr", "abs-craig")
+methods_of_krylov <- c("cg", "gmres", "lsqr", "craig", "abs-cg", "abs-gmres", "abs-lsqr", "abs-craig",
+                       "fridman", "bicg")
 
 test_that("iterative methods, with a matrix and with functions", {
   set.seed(3)
   x <- rnorm(80)
   for (method in methods_of_krylov) {
-    A <- tridiagonal(80, if (grepl("cg", method)) 0 else 0.4)
+    A <- tridiagonal(80, if (method %in% c("cg", "abs-cg", "fridman")) 0 else 0.4)
     b <- drop(A %*% x)
     r <- absp_krylov(A, b, method, tol = 1e-12)
     expect_close(r$x, x, 1e-10)
@@ -84,7 +85,7 @@ test_that("iterative methods, with a matrix and with functions", {
     expect_length(r$history, r$iterations + 1)
     expect_equal(r$history[1], 1)
 
-    needs_At <- !method %in% c("cg", "abs-cg", "gmres")
+    needs_At <- !method %in% c("cg", "abs-cg", "gmres", "fridman")
     forward <- function(x) A %*% x # a matrix with one column is accepted
     if (needs_At) expect_error(absp_krylov(forward, b, method), "also needs At")
     same <- absp_krylov(forward, b, method, At = if (needs_At) function(y) crossprod(A, y), tol = 1e-12)
@@ -116,6 +117,23 @@ test_that("reorthogonalisation saves iterations on an ill-conditioned matrix", {
   expect_lte(absp_krylov(A, b, "cg", max_iter = 5000, reorthogonalize = 10)$residual, 1e-7)
 })
 
+test_that("symmetric indefinite matrix", {
+  set.seed(5)
+  d <- 10^seq(-2, 0, length.out = 80) * c(1, -1)
+  Q <- qr.Q(qr(normal(80, 80)))
+  A <- Q %*% (d * t(Q))
+  A <- (A + t(A)) / 2
+  x <- rnorm(80)
+  b <- drop(A %*% x)
+  expect_error(absp_krylov(A, b, "cg", max_iter = 3000), class = "absp_not_positive_definite")
+  plain <- absp_krylov(A, b, "fridman", tol = 1e-11, max_iter = 3000)
+  full <- absp_krylov(A, b, "fridman", tol = 1e-11, max_iter = 3000, reorthogonalize = TRUE)
+  expect_close(plain$x, x, 1e-8)
+  expect_close(full$x, x, 1e-8)
+  expect_gt(plain$iterations, 81)
+  expect_lte(full$iterations, 81)
+})
+
 test_that("iterative methods: errors", {
   A <- tridiagonal(50)
   b <- rep(1:2, 25)
@@ -123,7 +141,10 @@ test_that("iterative methods: errors", {
   expect_s3_class(e, "absp_not_converged")
   expect_identical(e$result$iterations, 3L)
   expect_error(absp_krylov(diag(c(1, -1)), c(1, 1), "cg"), class = "absp_not_positive_definite")
-  expect_error(absp_krylov(A, b, "bicg"), "method must be one of")
+  expect_error(absp_krylov(A, b, "minres"), "method must be one of")
+  expect_error(absp_krylov(A, b, "bicg", restart = 3), "no restart")
+  expect_error(absp_krylov(A, b, "fridman", restart = 3), "no restart")
+  expect_error(absp_krylov(rbind(c(0, 1), c(-1, 0)), c(1, 0), "bicg"), "breakdown")
   expect_error(absp_krylov(A, b, "cg", restart = 3), "no restart")
   expect_error(absp_krylov(A, b, "lsqr", restart = 3), "no restart")
   expect_error(absp_krylov(A, b, "gmres", reorthogonalize = TRUE), "only for")

@@ -420,7 +420,9 @@ enum {
     ABSP_ABS_CG = 4,     /* as ABSP_CG; 1 product */
     ABSP_ABS_GMRES = 5,  /* as ABSP_GMRES; 2 products */
     ABSP_ABS_LSQR = 6,   /* as ABSP_LSQR; 3 products */
-    ABSP_ABS_CRAIG = 7   /* as ABSP_CRAIG; 3 products */
+    ABSP_ABS_CRAIG = 7,  /* as ABSP_CRAIG; 3 products */
+    ABSP_FRIDMAN = 8,    /* A symmetric, also indefinite; 1 product, no vectors stored (from version 2.3) */
+    ABSP_BICG = 9        /* A square; 2 products, no vectors stored (from version 2.3) */
 };
 
 /* Solve A x = b, or minimise ||A x - b|| with the two LSQR, by an iterative method started from x = 0.
@@ -430,14 +432,17 @@ enum {
  *   max_iter  <= 0 means 2 n, and 2 max(m, n) for the two CRAIG.
  *   restart   GMRES and the ABS methods: number of iterations after which the stored vectors are forgotten,
  *             which limits the memory and may slow down or prevent the convergence; <= 0 means never.
- *             ABSP_LSQR ignores it.  ABSP_CG and ABSP_CRAIG store no vectors if it is 0; if it is k > 0 they
- *             correct each residual against the latest k ones, if it is negative against all of them.
+ *             ABSP_LSQR and ABSP_BICG ignore it.  ABSP_CG, ABSP_CRAIG and ABSP_FRIDMAN store no vectors if it is 0;
+ *             if it is k > 0 they correct each residual (FRIDMAN: each direction) against the latest k ones, if it is
+ *             negative against all of them.
  *   residual  (may be NULL) receives the measure, computed again from x at the end.  It decides the status:
  *             rounding errors can make the method believe that it has converged when it has not.
  *   history   (may be NULL; otherwise max_iter > 0 is required, and there must be room for max_iter + 1
  *             numbers) receives the measure as seen by the method, at the start and after each iteration.
  *   iterations (may be NULL) = iterations performed.
- * ABSP_NOT_CONVERGED: x is the last point, or, with the ABS methods, the one with the smallest measure.
+ *   ABSP_FRIDMAN reduces the error at each step, and not the residual, which can grow for a while.  ABSP_BICG can meet a
+ *   division by zero, or nearly, and stop: then try ABSP_GMRES or ABSP_LSQR.
+ * ABSP_NOT_CONVERGED: x is the last point, or, with the ABS methods, FRIDMAN and BICG, the one with the smallest measure.
  * ABSP_NOT_POSITIVE_DEFINITE: ABSP_CG found a p with p'A p <= 0; x is the last point.
  * The symmetry of A is not checked. */
 ABSP_API int absp_dsparse_krylov(int method, absp_int m, absp_int n,
@@ -449,7 +454,7 @@ ABSP_API int absp_dsparse_krylov(int method, absp_int m, absp_int n,
 typedef int (*absp_dproduct)(int transposed, const double *x, double *y, void *data);
 
 /* As absp_dsparse_krylov, for a matrix known only through its products.  The transposed product is never
- * asked for by ABSP_CG, ABSP_GMRES and ABSP_ABS_CG.
+ * asked for by ABSP_CG, ABSP_GMRES, ABSP_ABS_CG and ABSP_FRIDMAN.
  * ABSP_STOPPED: `product` returned a number different from 0; x is not meaningful. */
 ABSP_API int absp_dkrylov(int method, absp_int m, absp_int n, absp_dproduct product, void *data,
                           const double *b, double tol, absp_int max_iter, absp_int restart,
@@ -522,7 +527,8 @@ enum {
     ABSP_NLS_PREDICTED = 0,   /* ABS: column j of the Jacobian at the point reached after j steps */
     ABSP_NLS_REFRESHED = 1,   /* ABS, with one more derivative and value of f per step: more robust local
                                  convergence when the residuals are large */
-    ABSP_NLS_GAUSS_NEWTON = 2,/* the whole Jacobian at one point (Levenberg-Marquardt), for comparison */
+    ABSP_NLS_GAUSS_NEWTON = 2,/* the whole Jacobian at one point (Levenberg-Marquardt): the most reliable
+                                 when x0 is far from the solution */
     ABSP_NLS_COLUMNS = 3      /* as PREDICTED, but f too is computed at each of those points: with the damping, the
                                  algorithm of Spedicato and Huang (1992) */
 };

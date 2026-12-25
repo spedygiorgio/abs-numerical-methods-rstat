@@ -1,3 +1,10 @@
+# abspack (development version)
+
+* `absp_krylov()`: two new methods that store no vectors, `"fridman"` for symmetric matrices, also indefinite, and `"bicg"` for
+  any square matrix.
+* `absp_nonlinear_lstsq()`: a solution where the residuals are zero up to rounding, but not below 1e-14 because their terms are large, is now
+  reported as converged.
+
 # abspack 2.2.0
 
 * First version for R. It has all the functions of the Python package, on the library ABSPACK 2.2.0.
