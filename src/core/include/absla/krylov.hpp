@@ -125,15 +125,6 @@ struct PreviousVectors {
     void remove(Vector& y) const {
         for (std::size_t j = 0; j < U.size(); ++j) axpy(-dot(D.empty() ? U[j] : D[j], y), U[j], y);
     }
-    // The same combination applied to a second sequence:  y <- y - sum_j c_j u_j,  z <- z - sum_j c_j t_j,  c_j = u_j^T y,
-    // with u_j the unit vectors kept here and t_j those kept in `twin`, stored at the same times.
-    void remove(Vector& y, const PreviousVectors& twin, Vector& z) const {
-        for (std::size_t j = 0; j < U.size(); ++j) {
-            const double c = dot(U[j], y);
-            axpy(-c, U[j], y);
-            axpy(-c, twin.U[j], z);
-        }
-    }
     void keep(Vector u) { store(U, std::move(u)); advance(); }
     void keep(Vector u, Vector d) { store(U, std::move(u)); store(D, std::move(d)); advance(); }
     std::size_t memory_doubles() const { return (U.empty() ? 0 : U[0].size() * U.size()) * (D.empty() ? 1 : 2); }
