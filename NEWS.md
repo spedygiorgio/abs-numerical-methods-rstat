@@ -1,4 +1,4 @@
-# abspack 2.3.0
+# abspack (development version)
 
 * `absp_qp_sequence()`: quadratic programs in sequence, with the same matrices and other right-hand sides. Each one starts from the
   constraints active at the solution before.
@@ -8,7 +8,7 @@
   any square matrix.
 * `absp_nonlinear_lstsq()`: a solution where the residuals are zero up to rounding, but not below 1e-14 because their terms are large, is now
   reported as converged.
-* C library 2.3.0.
+* C library 2.3.0, not yet released.
 
 # abspack 2.2.0
 
