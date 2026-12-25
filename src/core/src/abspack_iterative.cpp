@@ -12,6 +12,7 @@
 
 #include "absla/feasible_direction.hpp"
 #include "absla/kkt_sparse.hpp"
+#include "absla/conjugate_type.hpp"
 #include "absla/krylov.hpp"
 #include "absla/nonlinear.hpp"
 #include "absla/nonlinear_least_squares.hpp"
@@ -148,10 +149,10 @@ struct KrylovArguments {
 };
 
 void check_krylov(int method, Int m, Int n, const KrylovArguments& a, int first) {
-    require(method >= ABSP_CG && method <= ABSP_ABS_CRAIG, 1, "unknown method");
+    require(method >= ABSP_CG && method <= ABSP_BICG, 1, "unknown method");
     require(m >= 1, 2, "m must be >= 1");
     require(n >= 1, 3, "n must be >= 1");
-    const bool square = method == ABSP_CG || method == ABSP_GMRES || method == ABSP_ABS_CG || method == ABSP_ABS_GMRES;
+    const bool square = method != ABSP_LSQR && method != ABSP_CRAIG && method != ABSP_ABS_LSQR && method != ABSP_ABS_CRAIG;
     require(!square || m == n, 3, "this method needs a square matrix");
     check_input(a.b, m, 1, m, first, "b is NULL or contains NaN or infinity");
     require(!std::isnan(a.tol), first + 1, "tol is NaN");
@@ -173,7 +174,7 @@ int run_krylov(int method, const Op& A, const KrylovArguments& a) {
     absla::IterativeOptions opt;
     if (a.tol > 0) opt.tol = a.tol;
     if (a.max_iter > 0) opt.max_iter = static_cast<std::size_t>(a.max_iter);
-    if (method == ABSP_CG || method == ABSP_CRAIG) {
+    if (method == ABSP_CG || method == ABSP_CRAIG || method == ABSP_FRIDMAN) {
         opt.reorthogonalize = a.restart != 0;
         opt.reorth_vectors = a.restart > 0 ? static_cast<std::size_t>(a.restart) : 0;
     } else {
@@ -188,6 +189,8 @@ int run_krylov(int method, const Op& A, const KrylovArguments& a) {
         case ABSP_ABS_CG: r = absla::abs_cg(A, b, opt); break;
         case ABSP_ABS_GMRES: r = absla::abs_gmres(A, b, opt); break;
         case ABSP_ABS_LSQR: r = absla::abs_lsqr(A, b, opt); break;
+        case ABSP_FRIDMAN: r = absla::fridman(A, b, opt); break;
+        case ABSP_BICG: r = absla::bicg(A, b, opt); break;
         default: r = absla::abs_craig(A, b, opt); break;
     }
 

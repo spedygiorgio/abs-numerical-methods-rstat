@@ -196,7 +196,8 @@ enum class LsStop {
     Residual,        // ||f(x)|| <= eps_f                                          (success)
     Gradient,        // f orthogonal to every J p_i: all cosines <= gtol            (success)
     SmallReduction,  // the model predicts a relative decrease of F below ftol       (success)
-    SmallStep,       // ||step|| <= xtol ||x||; success only if the cosines are <= 1e-4
+    SmallStep,       // ||step|| <= xtol ||x||; success only if the cosines are <= 1e-4, or if f(x) is
+                     // zero to rounding: then f is noise, and so are its cosines
     MaxIterations,
     Breakdown        // non-finite values, or no usable direction left
 };
@@ -212,7 +213,10 @@ inline const char* to_string(LsStop s) {
 }
 
 struct NonlinearLsOptions {
-    LsSweep sweep = LsSweep::Predicted;   // the cheapest ABS variant
+    // Frozen + Damped = Levenberg-Marquardt.  It is the default because it is the most reliable far from the solution: of
+    // the 62 problems of benchmark_large_ls (n = 100) it solves 56, Predicted 48.  Predicted costs the same per sweep and
+    // is worth trying when the residual at the minimum is large and second_order is off.
+    LsSweep sweep = LsSweep::Frozen;
     LsGlobalization globalization = LsGlobalization::Damped;
     bool second_order = false;  // learn the term S (Frozen and Predicted with a jvp only); see the header
     bool reproject = true;      // second Gram-Schmidt pass (same x in exact arithmetic)
@@ -300,6 +304,7 @@ struct SweepOutcome {
     double max_cosine = 0.0; // max_i |v_i^T f(y_i)| / (||v_i|| ||f(y_i)||), without the extra rows
     std::size_t used = 0;    // directions actually used
     Vector D;                // column scaling after this sweep
+    Vector column_norm;      // ||a_k|| of the columns computed in this sweep
     bool corrected = false;  // B was used
     double F_plain = 0.0, F_corrected = 0.0;   // F at the end of the sweep, as predicted without and with B
 };
@@ -368,6 +373,7 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
     out.y = x;
     out.fy = fx;
     out.D = D;
+    out.column_norm.assign(n, 0.0);
     Vector& y = out.y;
     Vector rhat(M, 0.0);     // extended residual at y (exact, or predicted by the linear models)
     std::copy(fx.begin(), fx.end(), rhat.begin());
@@ -420,6 +426,7 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
         if (first) {
             const double cn = norm(c.data(), m);
             if (std::isfinite(cn)) out.D[k] = std::max(out.D[k], cn);
+            out.column_norm[k] = cn;
         }
         c.resize(M, 0.0);
         for (std::size_t i = m; i < M; ++i) c[i] = 0.0;
@@ -556,8 +563,8 @@ inline SweepOutcome sweep(Evaluator& ev, const NonlinearLsOptions& opt, const Ve
 // ------------------------------------------------------------------------------------------------
 // The solver.
 //     NonlinearLsResult r = solve_nonlinear_least_squares(problem, x0);
-// By default: ABS predicted, with damping.  opt.sweep = LsSweep::Frozen gives Levenberg-Marquardt, or
-// Gauss-Newton with globalization = None.
+// By default: Levenberg-Marquardt (opt.sweep = LsSweep::Frozen, damped); with globalization = None it is
+// Gauss-Newton.  The ABS sweeps are chosen with opt.sweep, for example LsSweep::Predicted.
 // ------------------------------------------------------------------------------------------------
 inline NonlinearLsResult solve_nonlinear_least_squares(const LeastSquaresProblem& prob, Vector x0,
                                                        const NonlinearLsOptions& opt = {}) {
@@ -582,11 +589,16 @@ inline NonlinearLsResult solve_nonlinear_least_squares(const LeastSquaresProblem
     const bool learn = opt.second_order && (opt.sweep == LsSweep::Frozen || (opt.sweep == LsSweep::Predicted && prob.jvp));
     SecondOrder second;
     bool switched = false;
+    // sum_k ||a_k|| |x_k|: a relative change eps of the x_k changes f by up to eps times this quantity, so below
+    // that level the computed f(x) cannot be told from zero.  A few operations inside f give the factor 10.
+    double sensitivity = 0.0;
 
     auto finish = [&](LsStop s) {
         res.stop = s;
         res.converged = s == LsStop::Residual || s == LsStop::Gradient || s == LsStop::SmallReduction ||
-                        (s == LsStop::SmallStep && res.max_cosine <= 1e-4);
+                        (s == LsStop::SmallStep &&
+                         (res.max_cosine <= 1e-4 ||
+                          std::sqrt(F) <= 10.0 * std::numeric_limits<double>::epsilon() * sensitivity));
         res.x = x;
         res.F = F;
         res.lambda = lambda;
@@ -602,7 +614,11 @@ inline NonlinearLsResult solve_nonlinear_least_squares(const LeastSquaresProblem
         res.stats.corrected += s.corrected;
         const double Fnew = s.ok ? dot(s.fy, s.fy) : std::numeric_limits<double>::infinity();
         if (s.ok && s.used == 0) return finish(LsStop::Breakdown);   // J(x) is zero
-        if (s.ok) res.max_cosine = s.max_cosine;
+        if (s.ok) {
+            res.max_cosine = s.max_cosine;
+            sensitivity = 0.0;
+            for (std::size_t j = 0; j < prob.n; ++j) sensitivity += s.column_norm[j] * std::fabs(x[j]);
+        }
 
         // Size of the step, and the decrease of F promised by the linear models.  s.decrease refers
         // to the extended vector; the part lambda ||D step||^2 left in the extra rows is added back.

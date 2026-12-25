@@ -1,7 +1,8 @@
 # Sparse matrices and iterative methods.
 
 # The names of the methods, in the order of the library (ABSP_CG, ... in abspack.h).
-krylov_methods <- c("cg", "gmres", "lsqr", "craig", "abs-cg", "abs-gmres", "abs-lsqr", "abs-craig")
+krylov_methods <- c("cg", "gmres", "lsqr", "craig", "abs-cg", "abs-gmres", "abs-lsqr", "abs-craig",
+                    "fridman", "bicg")
 
 #' Sparse linear systems of any shape and rank
 #'
@@ -40,18 +41,18 @@ absp_sparse_solve <- function(A, b, pivoting = "sparse", dep_tol = NULL, res_tol
   result
 }
 
-# The argument `restart` of the C function, which has two meanings: for "cg" and "craig" it is the number of
-# residuals to correct against, -1 for all of them.
+# The argument `restart` of the C function, which has two meanings: for "cg", "craig" and "fridman" it is the number of
+# residuals ("fridman": directions) to correct against, -1 for all of them.
 as_stored <- function(method, restart, reorthogonalize) {
-  if (method %in% c("cg", "craig")) {
+  if (method %in% c("cg", "craig", "fridman")) {
     if (!is.null(restart)) wrong("\"%s\" has no restart", method)
     if (isTRUE(reorthogonalize)) return(-1L)
     if (isFALSE(reorthogonalize)) return(0L)
     return(as_count(reorthogonalize, "reorthogonalize"))
   }
-  if (!isFALSE(reorthogonalize)) wrong("reorthogonalize is only for \"cg\" and \"craig\"")
+  if (!isFALSE(reorthogonalize)) wrong("reorthogonalize is only for \"cg\", \"craig\" and \"fridman\"")
   if (is.null(restart)) return(0L)
-  if (method == "lsqr") wrong("\"lsqr\" has no restart")
+  if (method %in% c("lsqr", "bicg")) wrong("\"%s\" has no restart", method)
   as_count(restart, "restart")
 }
 
@@ -70,18 +71,25 @@ as_stored <- function(method, restart, reorthogonalize) {
 #' | `"abs-gmres"` | as `"gmres"` | 2 | 2 per iteration |
 #' | `"abs-lsqr"` | as `"lsqr"` | 3 | 2 per iteration |
 #' | `"abs-craig"` | as `"craig"` | 3 | 4 per iteration |
+#' | `"fridman"` | `A` symmetric, also indefinite | 1 | none |
+#' | `"bicg"` | `A` square | 2 | none |
 #'
 #' The `abs-` methods are the others written as members of the ABS class. With exact arithmetic they would give the
 #' same points; with rounding they often need fewer iterations on ill-conditioned problems, because every direction
 #' is corrected against all the previous ones. `"cg"` with `reorthogonalize = TRUE` has a similar effect at a
 #' lower cost.
 #'
+#' `"fridman"` (Fridman's method, in the stable form of Freund) is meant for symmetric matrices with eigenvalues of both
+#' signs. It reduces the error at every step; the residual may grow for a while. `"bicg"` (biconjugate gradients) can
+#' stop on a division by zero: then try `"gmres"` or `"lsqr"`.
+#'
 #' @param A Matrix with `m` rows and `n` columns: any matrix of the package Matrix, an ordinary one, or a function
-#'   that, given a vector `x` of `n` elements, returns `A x`. For the two CG the symmetry is not checked.
+#'   that, given a vector `x` of `n` elements, returns `A x`. For the two CG and Fridman the
+#'   symmetry is not checked.
 #' @param b Vector of `m` elements.
 #' @param method One of the names in the table.
 #' @param At Only if `A` is a function: another function that, given a vector `y` of `m` elements, returns `A'y`. The
-#'   methods `"cg"`, `"abs-cg"` and `"gmres"` do not need it.
+#'   methods `"cg"`, `"abs-cg"`, `"gmres"` and `"fridman"` do not need it.
 #' @param n Only if `A` is a function: the number of unknowns. The default is `m`, the length of `b`.
 #' @param tol Value of `residual` at which the iteration stops. `"lsqr"` also stops when
 #'   `||b - A x|| <= tol ||b||`.
@@ -89,14 +97,14 @@ as_stored <- function(method, restart, reorthogonalize) {
 #' @param restart For `"gmres"` and the `abs-` methods: iterations after which the stored vectors are forgotten. It
 #'   limits the memory, and may slow down or prevent convergence. The default, `NULL`, is never.
 #' @param reorthogonalize For `"cg"` and `"craig"`: `TRUE` corrects each residual against all the previous ones, a
-#'   number only against that many.
+#'   number only against that many. For `"fridman"`: the same for the directions.
 #' @return A list with elements
 #'   \item{x}{the solution; it takes the names of the columns of `A`}
 #'   \item{iterations}{iterations performed}
 #'   \item{residual}{`||b - A x|| / ||b||`, or `||A'(b - A x)|| / ||A'b||` for the two LSQR, computed from `x`}
 #'   \item{history}{the same quantity as seen by the method, at the start and after each iteration}
 #' @section Errors:
-#' `absp_not_converged`: the `result` of the error is the last point, or the best one for the `abs-` methods. The residual is
+#' `absp_not_converged`: the `result` of the error is the last point, or the best one for the `abs-` methods, Fridman and BiCG. The residual is
 #' computed again from `x` before declaring success. `absp_not_positive_definite`: `"cg"` found that the matrix is
 #' not positive definite. See [absp_errors]. An error raised by the functions `A` and `At` reaches the caller
 #' unchanged.
@@ -116,7 +124,7 @@ absp_krylov <- function(A, b, method, At = NULL, n = NULL, tol = 1e-8, max_iter 
     b <- as_real_vector(b, "b", length(b))
     size <- c(length(b), if (is.null(n)) length(b) else as_count(n, "n"))
     if (is.null(At)) {
-      if (!method %in% c("cg", "abs-cg", "gmres")) wrong("\"%s\" also needs At, the product with the transposed matrix", method)
+      if (!method %in% c("cg", "abs-cg", "gmres", "fridman")) wrong("\"%s\" also needs At, the product with the transposed matrix", method)
     } else if (!is.function(At)) {
       wrong("At must be a function")
     }
@@ -133,7 +141,7 @@ absp_krylov <- function(A, b, method, At = NULL, n = NULL, tol = 1e-8, max_iter 
     b <- as_real_vector(b, "b", size[1])
   }
   if (min(size) == 0L) wrong("A must have at least one row and one column")
-  if (size[1] != size[2] && method %in% c("cg", "abs-cg", "gmres", "abs-gmres")) {
+  if (size[1] != size[2] && method %in% c("cg", "abs-cg", "gmres", "abs-gmres", "fridman", "bicg")) {
     wrong("\"%s\" needs a square matrix, not %d x %d", method, size[1], size[2])
   }
   # The default of the library, needed here to know the size of the history.

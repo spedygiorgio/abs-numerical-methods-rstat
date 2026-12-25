@@ -18,14 +18,15 @@ absp_krylov(
 }
 \arguments{
 \item{A}{Matrix with \code{m} rows and \code{n} columns: any matrix of the package Matrix, an ordinary one, or a function
-that, given a vector \code{x} of \code{n} elements, returns \verb{A x}. For the two CG the symmetry is not checked.}
+that, given a vector \code{x} of \code{n} elements, returns \verb{A x}. For the two CG and Fridman the
+symmetry is not checked.}
 
 \item{b}{Vector of \code{m} elements.}
 
 \item{method}{One of the names in the table.}
 
 \item{At}{Only if \code{A} is a function: another function that, given a vector \code{y} of \code{m} elements, returns \verb{A'y}. The
-methods \code{"cg"}, \code{"abs-cg"} and \code{"gmres"} do not need it.}
+methods \code{"cg"}, \code{"abs-cg"}, \code{"gmres"} and \code{"fridman"} do not need it.}
 
 \item{n}{Only if \code{A} is a function: the number of unknowns. The default is \code{m}, the length of \code{b}.}
 
@@ -38,7 +39,7 @@ methods \code{"cg"}, \code{"abs-cg"} and \code{"gmres"} do not need it.}
 limits the memory, and may slow down or prevent convergence. The default, \code{NULL}, is never.}
 
 \item{reorthogonalize}{For \code{"cg"} and \code{"craig"}: \code{TRUE} corrects each residual against all the previous ones, a
-number only against that many.}
+number only against that many. For \code{"fridman"}: the same for the directions.}
 }
 \value{
 A list with elements
@@ -62,6 +63,8 @@ only to multiply vectors, and can be replaced by a function.
    \code{"abs-gmres"} \tab as \code{"gmres"} \tab 2 \tab 2 per iteration \cr
    \code{"abs-lsqr"} \tab as \code{"lsqr"} \tab 3 \tab 2 per iteration \cr
    \code{"abs-craig"} \tab as \code{"craig"} \tab 3 \tab 4 per iteration \cr
+   \code{"fridman"} \tab \code{A} symmetric, also indefinite \tab 1 \tab none \cr
+   \code{"bicg"} \tab \code{A} square \tab 2 \tab none \cr
 }
 
 
@@ -69,10 +72,14 @@ The \verb{abs-} methods are the others written as members of the ABS class. With
 same points; with rounding they often need fewer iterations on ill-conditioned problems, because every direction
 is corrected against all the previous ones. \code{"cg"} with \code{reorthogonalize = TRUE} has a similar effect at a
 lower cost.
+
+\code{"fridman"} (Fridman's method, in the stable form of Freund) is meant for symmetric matrices with eigenvalues of both
+signs. It reduces the error at every step; the residual may grow for a while. \code{"bicg"} (biconjugate gradients) can
+stop on a division by zero: then try \code{"gmres"} or \code{"lsqr"}.
 }
 \section{Errors}{
 
-\code{absp_not_converged}: the \code{result} of the error is the last point, or the best one for the \verb{abs-} methods. The residual is
+\code{absp_not_converged}: the \code{result} of the error is the last point, or the best one for the \verb{abs-} methods, Fridman and BiCG. The residual is
 computed again from \code{x} before declaring success. \code{absp_not_positive_definite}: \code{"cg"} found that the matrix is
 not positive definite. See \link{absp_errors}. An error raised by the functions \code{A} and \code{At} reaches the caller
 unchanged.
