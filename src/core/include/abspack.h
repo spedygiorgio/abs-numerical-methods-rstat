@@ -53,7 +53,7 @@
 #include <stdint.h>
 
 #define ABSP_VERSION_MAJOR 2
-#define ABSP_VERSION_MINOR 2
+#define ABSP_VERSION_MINOR 3
 #define ABSP_VERSION_PATCH 0
 
 /* ABSP_STATIC must be defined by programs that link the static library on Windows (CMake does it). */
@@ -276,6 +276,30 @@ ABSP_API int absp_dqp(absp_int n, absp_int m, absp_int k,
                       const double *C, absp_int ldc, const double *d,
                       double tol, double dep_tol, absp_int max_iter,
                       double *x, double *y, double *z, absp_int *iterations);
+
+/* Quadratic programs in sequence: the same G, A and C, while g, b and d change (control, parametric studies).
+ * Each program starts from the constraints active at the solution before, which saves most of the work when the
+ * programs are similar.  The answers are those of absp_dqp, up to rounding.  Since 2.3.0. */
+typedef struct absp_dqp_sequence absp_dqp_sequence;   /* opaque */
+
+/* Prepare a sequence.  The arguments are those of absp_dqp; the arrays are copied.  max_iter is the limit for one
+ * program.  Release *sequence with absp_dqp_free.
+ * ABSP_NOT_POSITIVE_DEFINITE: G is not positive definite, and *sequence is NULL. */
+ABSP_API int absp_dqp_create(absp_int n, absp_int m, absp_int k,
+                             const double *G, absp_int ldg,
+                             const double *A, absp_int lda,
+                             const double *C, absp_int ldc,
+                             double tol, double dep_tol, absp_int max_iter,
+                             absp_dqp_sequence **sequence);
+
+/* Solve the program with these g (n elements), b (m) and d (k).  x, y, z, iterations and the status are those of
+ * absp_dqp; iterations counts also the constraints of the previous program that are no longer active.
+ * After any status, ABSP_NO_MEMORY included, the sequence can be used for other programs. */
+ABSP_API int absp_dqp_next(absp_dqp_sequence *sequence, const double *g, const double *b, const double *d,
+                           double *x, double *y, double *z, absp_int *iterations);
+
+/* Release the sequence.  NULL is accepted. */
+ABSP_API void absp_dqp_free(absp_dqp_sequence *sequence);
 
 /* A point that satisfies   A x = b ,  C x <= d ,   or a PROOF that there is none.  Since 2.1.0.
  *   A is m x n, C is k x n, of any rank; m and k may be 0.  tol, dep_tol and their defaults are those of

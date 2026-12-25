@@ -49,7 +49,8 @@ Minimises \verb{1/2 x'G x - g'x} subject to \verb{A x = b} and \verb{C x <= d}, 
 \details{
 The method is the dual active-set one of Goldfarb and Idnani, whose steps are updates of Xia's form of the ABS
 matrix. No feasible point is needed to start. With \code{G} the identity and \code{g = x0} the result is the point of
-the feasible set nearest to \code{x0}.
+the feasible set nearest to \code{x0}. For many programs that differ only in \code{g}, \code{b} and \code{d}, \code{\link[=absp_qp_sequence]{absp_qp_sequence()}} is
+faster.
 }
 \section{Errors}{
 

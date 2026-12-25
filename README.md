@@ -58,6 +58,7 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 | `absp_nullspace(A)`, `absp_rank(A)` | `A Z = 0`; numerical rank | a matrix; a number |
 | `absp_kkt(G, g, C, c)` | minimise `1/2 x'G x - g'x` with `C x = c` (note the minus) | `x, multipliers, rank` |
 | `absp_qp(G, g, A, b, C, d)` | the same with `A x = b`, `C x <= d`, `G` positive definite | `x, y, z, iterations` |
+| `absp_qp_sequence(G, A, C)` | many programs `absp_qp` with the same matrices: `$solve(g, b, d)` starts from the solution before | `x, y, z, iterations` |
 | `absp_feasible(A, b, C, d)` | a point with `A x = b`, `C x <= d`, or a proof that none exists | a vector |
 | `absp_lp(A, b, c, upper)` | minimise `c'x` with `A x = b`, `0 <= x <= upper` | `x, y, objective, iterations` |
 | `absp_stochastic(A, b, b_cov)` | mean and covariance of the solution when `b` is random; also conditioning of a normal law on `A x = b` | `x, cov, G, rank` |
@@ -92,24 +93,30 @@ For one dense square system, `solve()` of base R is as accurate and faster. `abs
 rectangular or singular, when you need the rank or the null space together with the solution, when the matrix is
 ill conditioned and its numbers are exact (`absp_lstsq_refined`), and above all when equations arrive one at a time.
 
+When only `g`, `b` and `d` of a quadratic program change, `absp_qp_sequence()` saves most of the steps. If speed is what you need there, the
+solver DAQP is still 2 to 3.4 times faster than ours, both called from C++
+([comparison](https://github.com/spedygiorgio/abs-numerical-methods-core/blob/main/docs/QP_SOLVERS.md) with quadprog, DAQP and qpOASES). To smooth
+mortality tables use the package WH: with an ABS solver inside it gives the same results, not faster
+([comparison](https://github.com/spedygiorgio/abs-numerical-methods-core/blob/main/docs/WHITTAKER_HENDERSON.md)).
+
 The matrix products are done by the BLAS that R uses. The one distributed with R is slow on matrices with more than a few
 hundred rows: an optimised one, such as OpenBLAS, speeds up this package and the rest of R.
 
 ## Development
 
 The C++ library is in another repository,
-[abs-numerical-methods-core](https://github.com/spedygiorgio/abs-numerical-methods-core), which also explains the methods.
+[abs-numerical-methods-core](https://github.com/spedygiorgio/abs-numerical-methods-core), which also explains the methods, on its [web site](https://spedygiorgio.github.io/abs-numerical-methods-core/) too.
 Here `src/core/` is a copy of the files needed, taken at the commit written in `src/core/COMMIT`. It is a copy, and not a
 git submodule as in the Python package, because `install_github()` leaves submodules out. Do not change it by hand. To move to a newer
-version, for example 2.2.0:
+version, for example 2.3.0:
 
 ```
-tools/update_core.sh ../abs-numerical-methods-core 2.2.0
+tools/update_core.sh ../abs-numerical-methods-core 2.3.0
 ```
 
 The calls to the library are in `src/bindings.c`; checks of the arguments, errors and documentation are in `R/`. After changing the comments
-that begin with `#'`, run `roxygen2::roxygenise()`, which writes `man/` and `NAMESPACE`. The first two numbers of the version
-are those of the library.
+that begin with `#'`, run `roxygen2::roxygenise()`, which writes `man/` and `NAMESPACE`. A release has the same version, and
+the same tag, as the library and the Python package.
 
 ## Checks and releases
 

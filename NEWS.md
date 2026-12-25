@@ -1,9 +1,14 @@
-# abspack (development version)
+# abspack 2.3.0
 
+* `absp_qp_sequence()`: quadratic programs in sequence, with the same matrices and other right-hand sides. Each one starts from the
+  constraints active at the solution before.
+* `absp_lstsq_refined()`: when the columns of `A` differ by more than 1e10 in size, a very small unknown could be wrong and the
+  result still be given as good, also depending on the processor. Now the result is right, or the error is `absp_not_converged`.
 * `absp_krylov()`: two new methods that store no vectors, `"fridman"` for symmetric matrices, also indefinite, and `"bicg"` for
   any square matrix.
 * `absp_nonlinear_lstsq()`: a solution where the residuals are zero up to rounding, but not below 1e-14 because their terms are large, is now
   reported as converged.
+* C library 2.3.0.
 
 # abspack 2.2.0
 
