@@ -1,4 +1,4 @@
-# abspack (development version)
+# abspack 2.3.0
 
 * `absp_qp_sequence()`: quadratic programs in sequence, with the same matrices and other right-hand sides. Each one starts from the
   constraints active at the solution before.
@@ -13,7 +13,9 @@
 * `absp_banded_solve()`: band matrices of any shape and rank, also with some full rows and columns at the end. `absp_banded_rows()`: the
   same with the rows computed one at a time by a function and never stored, for matrices full below the diagonal.
 * `absp_sparse_lstsq()` and `absp_sparse_minnorm()`: least squares and minimum norm for band and staircase matrices of any rank.
-* C library 2.3.0, not yet released.
+* `absp_minnorm()` and `absp_lstsq()`: a matrix whose first rows (or columns) are ill-conditioned all together could be refused as
+  incompatible although it is not, or give a wrong solution of minimum norm and a rank too large. Corrected.
+* C library 2.3.0.
 
 # abspack 2.2.0
 
