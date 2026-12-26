@@ -257,7 +257,11 @@ int run_krylov(int method, const Op& A, const KrylovArguments& a) {
         case ABSP_ABS_LSQR: r = absla::abs_lsqr(A, b, opt); break;
         case ABSP_FRIDMAN: r = absla::fridman(A, b, opt); break;
         case ABSP_BICG: r = absla::bicg(A, b, opt); break;
-        default: r = absla::abs_craig(A, b, opt); break;
+        default:
+            // Its directions are the only ones that lose accuracy with one projection (docs/REPROJECTION.md).
+            opt.reproject_kappa = 2.0;
+            r = absla::abs_craig(A, b, opt);
+            break;
     }
 
     // The methods update the residual by recursion, and in the end it may be far from the true one.

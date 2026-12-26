@@ -34,6 +34,9 @@ template <> struct Precision<double> {
     static constexpr double rounding_tol = 2.2e-10, data_noise = 1e-15, certain_lx = 1e-9, certificate_tol = 2e-15;
     static constexpr double defer_lx[] = {0.3, 0.1, 1e-2, 1e-4, 1e-6, 0.0};   // 0: the last time only dep_tol counts
     static constexpr double defer_huang[] = {1e-2, 1e-4, 1e-6, 0.0};
+    // Huang: a basis whose smallest singular value (columns of norm 1) is below this is chosen again with pivoting.
+    // The first limit when some vector was left out, the second when none was.
+    static constexpr double suspect_dependent = 1e-3, suspect_full = 1e-7;
     static constexpr double loss = 5e-15, unit = 2e-16;
     static constexpr double tiny = 1e-300;             // stands for a norm equal to zero
 };
@@ -44,6 +47,7 @@ template <> struct Precision<float> {
     static double huang_tol() { return 3e-5; }
     static constexpr double defer_lx[] = {0.3, 0.1, 1e-2, 1e-3, 0.0};
     static constexpr double defer_huang[] = {1e-1, 1e-2, 1e-3, 0.0};
+    static constexpr double suspect_dependent = 3e-2, suspect_full = 1e-3;
     static constexpr double loss = 2.7e-6, unit = 1.1e-7;
     static constexpr double tiny = 1e-300;             // norms are always computed in double precision
 };

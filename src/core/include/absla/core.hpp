@@ -86,7 +86,37 @@ struct Options {
     // that H should have annihilated (Broyden 1985).  0 = off, 1 = one extra product (usually
     // enough), 2 = two.  Only valid when H_1 = I.
     int reprojections = 0;
+
+    // ADAPTIVE reprojection ("twice is enough", Kahan and Parlett; for conjugate directions Abaffy 2016, 2017 and
+    // Abaffy, Moriggia 2024): the extra product is done only when the first one removed a large part of the vector, since
+    // only then its rounding errors became relatively large.  0 = off; otherwise kappa >= 1.2 (the papers use 1.25 and
+    // 100), and `reprojections` is ignored.  The rule, with q' = H q, q'' = H q' and mu a squared length:
+    //     mu(q')  > mu(q) / kappa     accept q'                              (case 1)
+    //     mu(q'') >= mu(q') / kappa   accept q''                             (case 2)
+    //     otherwise                   q is in the span of the vectors already treated: 0   (case 3)
+    // The smaller kappa, the more often the product is repeated.  mu(q) is q^T q, but for the search direction of the
+    // methods with v_i = p_i or v_i = A p_i it is v(q)^T A q, i.e. q^T A q or ||A q||^2: with w_i = z_i these are the lengths
+    // for which H^T is an orthogonal projection, and in q^T q the vector may not shrink at all.  With an unrelated w_i
+    // (a row of A, for instance) the projection is oblique and the rule can miss a loss of accuracy: there use
+    // reprojections = 1.  See docs/REPROJECTION.md.
+    double reproject_kappa = 0.0;
 };
+
+namespace detail {
+inline void check_kappa(double kappa) {
+    if (kappa != 0.0 && !(kappa >= 1.2)) throw std::invalid_argument("absla: reproject_kappa must be 0 or >= 1.2");
+}
+// The three cases above.  q1 = first projection, mu0 = mu(q), project(q1) = the second one.  Returns the products added.
+template <class Project, class Measure>
+int twice_is_enough(double kappa, double mu0, Vector& q1, const Project& project, const Measure& mu, bool zero_if_dependent) {
+    const double mu1 = mu(q1);
+    if (mu1 > mu0 / kappa) return 0;
+    Vector q2 = project(q1);
+    if (mu(q2) >= mu1 / kappa || !zero_if_dependent) q1 = std::move(q2);
+    else std::fill(q1.begin(), q1.end(), 0.0);
+    return 1;
+}
+}  // namespace detail
 
 // ---------------------------------------------------------------------------------------------
 // The information given to the user-supplied parameter functions at every step.  Functions can
@@ -145,6 +175,7 @@ struct GenericResult {
     std::size_t failed_step = 0;               // step where we stopped (incompatible / breakdown)
     bool breakdown = false;                    // a parameter condition (z^T s != 0 ...) failed
     std::string message;                       // human-readable reason for incompatible/breakdown
+    std::size_t reprojected = 0;               // products repeated by the adaptive rule (Options::reproject_kappa)
 
     Matrix H;                    // final Abaffian H_{m+1}; its rows span Null(A)  (see below)
     std::vector<Vector> P;       // the search directions p_i actually used (one per independent step)
@@ -182,7 +213,10 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
     opt.dep_tol = resolve_tol(opt.dep_tol, m, n);   // negative (auto_tol) -> adaptive value
     if (b.size() != m) throw std::invalid_argument("absla::solve_generic: size of b != rows of A");
     if (!prm.z) throw std::invalid_argument("absla::solve_generic: parameter z is required");
-    if (opt.reprojections > 0 && prm.H1.rows != 0)
+    detail::check_kappa(opt.reproject_kappa);
+    const bool adaptive = opt.reproject_kappa > 0.0;
+    if (adaptive) opt.reprojections = 0;
+    if ((adaptive || opt.reprojections > 0) && prm.H1.rows != 0)
         throw std::invalid_argument("absla::solve_generic: reprojection needs H_1 = I");
     if (prm.on_start) prm.on_start();
 
@@ -198,6 +232,7 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
     const Vector none;  // an empty vector used to say "not available yet" in State
 
     // y = H x   and   y = H^T x   (dense products), with optional reprojection.
+    const auto square = [](const Vector& y) { return dot(y, y); };
     auto Hmul = [&](const Vector& x) {
         Vector y(n, 0.0);
         detail::add_product(1.0, H.data.data(), n, n, n, x.data(), y.data());
@@ -206,9 +241,18 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
             detail::add_product(1.0, H.data.data(), n, n, n, y.data(), y2.data());
             y = std::move(y2);
         }
+        if (adaptive) {
+            const auto again = [&](const Vector& in) {
+                Vector out(n, 0.0);
+                detail::add_product(1.0, H.data.data(), n, n, n, in.data(), out.data());
+                return out;
+            };
+            res.reprojected += detail::twice_is_enough(opt.reproject_kappa, dot(x, x), y, again, square, true);
+        }
         return y;
     };
-    auto HTmul = [&](const Vector& x) {
+    // mu = the squared length of the adaptive rule; a direction that is only rounding noise becomes 0 if `zero`.
+    auto HTmul = [&](const Vector& x, const std::function<double(const Vector&)>& mu, bool zero) {
         auto once = [&](const Vector& in) {
             Vector y(n, 0.0);
             std::size_t nonzeros = 0;                  // often x is a unit vector: then only one row of H is needed
@@ -227,6 +271,7 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
         };
         Vector y = once(x);
         for (int t = 0; t < opt.reprojections; ++t) y = once(y);
+        if (adaptive) res.reprojected += detail::twice_is_enough(opt.reproject_kappa, mu(x), y, once, mu, zero);
         return y;
     };
 
@@ -242,7 +287,12 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
         if (prm.v_depends_on_p) {
             // p first (z cannot depend on s here), then v as a function of p.
             z = prm.z(State{step, res.rank, A, b, H, res.x, r, none, none});
-            p = HTmul(z);
+            // v(q)^T A q = q^T A q in the conjugate direction subclass, ||A q||^2 in the orthogonally scaled one.
+            const auto energy = [&](const Vector& y) {
+                const Vector vy = prm.v(State{step, res.rank, A, b, H, res.x, r, none, y});
+                return std::fabs(dot(vy, matvec(A, y)));   // fabs: A may be indefinite
+            };
+            p = HTmul(z, energy, true);
             v = prm.v(State{step, res.rank, A, b, H, res.x, r, none, p});
         } else {
             v = prm.v ? prm.v(State{step, res.rank, A, b, H, res.x, r, none, none}) : unit(m, step);
@@ -273,7 +323,7 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
         // ---- search direction ---------------------------------------------------------------
         if (!prm.v_depends_on_p) {
             z = prm.z(State{step, res.rank, A, b, H, res.x, r, s, none});
-            p = HTmul(z);
+            p = HTmul(z, square, false);
         }
         const double up = dot(u, p);             // u^T p = v^T A p, must be nonzero
         if (!detail::usable_denominator(up, nu * norm(p))) {
@@ -288,7 +338,7 @@ inline GenericResult solve_generic(const Matrix& A, const Vector& b, const Param
 
         // ---- update the Abaffian:  H <- H - s (H^T w)^T / (w^T s)  --------------------------
         w = prm.w ? prm.w(State{step, res.rank, A, b, H, res.x, r, s, p}) : z;
-        q = HTmul(w);                            // q = H^T w
+        q = w == z ? p : HTmul(w, square, false);                            // q = H^T w
         const double ws = dot(w, s);             // w^T s, must be nonzero
         if (!detail::usable_denominator(ws, norm(w) * ns)) {
             res.breakdown = true;

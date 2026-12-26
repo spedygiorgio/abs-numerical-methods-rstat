@@ -613,8 +613,10 @@ private:
     std::vector<T> z_;
 };
 
+// The columns of V are taken in their order, except those that wait (see defer_huang).  With wait = false none waits: for an
+// order that was already chosen, where a column that waited would let the columns after it be judged before the basis is whole.
 template <class T>
-HuangOf<T> huang_factor(Int p, Int q, const T* V, Int ldv, double dep_tol) {
+static HuangOf<T> huang_in_order(Int p, Int q, const T* V, Int ldv, double dep_tol, bool wait = true) {
     HuangOf<T> f;
     f.p = p, f.q = q;
     const Int cap = std::min(p, q);
@@ -629,6 +631,7 @@ HuangOf<T> huang_factor(Int p, Int q, const T* V, Int ldv, double dep_tol) {
     std::vector<Int> todo(static_cast<std::size_t>(q)), waiting;
     std::iota(todo.begin(), todo.end(), Int(0));
     for (double defer : Precision<Real<T>>::defer_huang) {
+        if (!wait) defer = 0;
         for (Int first = 0; first < Int(todo.size()); first += kBlock) {
             const Int nb = std::min(kBlock, Int(todo.size()) - first), r0 = f.rank;
             const Int* col = &todo[first];              // the columns of this block
@@ -701,6 +704,105 @@ HuangOf<T> huang_factor(Int p, Int q, const T* V, Int ldv, double dep_tol) {
         todo.swap(waiting);
         waiting.clear();
     }
+    std::sort(f.dependent.begin(), f.dependent.end());
+    return f;
+}
+
+// WHEN IS THE CHOICE OF THE BASIS BAD?
+// Each vector can have a good part orthogonal to the previous ones and yet all together be almost dependent (Kahan's
+// matrix is the classical example; the first rows of a staircase are a common one).  When other vectors are combinations
+// of the chosen ones, such a basis spoils them: a solution of minimum norm computed from it can be far from right or be
+// refused as incompatible, and rounding errors can pass for a new direction.
+//
+// An estimate from above of the smallest singular value of the triangle of the chosen columns, scaled to norm 1: one step
+// of inverse iteration, from a right-hand side of modulus 1 chosen so that the solution of T^H u = s grows.
+template <class T>
+static double basis_margin(const HuangOf<T>& f, const T* V, Int ldv) {
+    const Int r = f.rank;
+    if (r == 0) return 1.0;
+    std::vector<double> size(static_cast<std::size_t>(r));
+    for (Int t = 0; t < r; ++t) size[t] = norm(V + f.columns[t] * ldv, f.p);
+    std::vector<T> u(static_cast<std::size_t>(r));
+    const auto column = [&](Int t) { return f.R.data() + f.columns[t] * f.ldr; };
+    for (Int t = 0; t < r; ++t) {                       // T^H u = s, with s of modulus 1
+        const T* R = column(t);
+        const T sum = divide(inner(R, u.data(), t), size[t]);
+        const double a = std::sqrt(square(sum));
+        const T s = a > 0 ? divide(sum, a) : T(1);       // the phase of the sum
+        u[t] = divide(-(sum + s), std::abs(R[t]) / size[t]);
+        if (!(std::sqrt(square(u[t])) < 1e30)) return 0;
+    }
+    const double nu = norm(u.data(), r);
+    for (Int t = r; t-- > 0;) {                          // T v = u, in the place of u
+        T w = u[t];
+        for (Int k = t + 1; k < r; ++k) w -= mul(column(k)[t], divide(u[k], size[k]));
+        u[t] = divide(w, std::abs(column(t)[t]) / size[t]);
+        if (!(std::sqrt(square(u[t])) < 1e30)) return 0;
+    }
+    return nu / norm(u.data(), r);
+}
+
+// The order of Gram-Schmidt with column pivoting: each time the column with the largest part, relative to its length,
+// orthogonal to those already taken.  Columns that are left with nothing (<= dep_tol) keep their order, at the end.
+// The lengths are updated from the coefficients, and computed again when the subtraction has cancelled most of their
+// digits (as in the pivoted QR of LAPACK).  O(p q rank) operations.
+template <class T>
+static std::vector<Int> pivoted_order(Int p, Int q, const T* V, Int ldv, double dep_tol) {
+    std::vector<T> W(count(p, q));
+    std::vector<double> length(static_cast<std::size_t>(q)), computed(static_cast<std::size_t>(q));
+    for (Int j = 0; j < q; ++j) {
+        const double nv = norm(V + j * ldv, p);
+        for (Int i = 0; i < p; ++i) W[i + j * p] = nv > 0 ? divide(V[i + j * ldv], nv) : T();
+        length[j] = computed[j] = nv > 0 ? 1.0 : 0.0;
+    }
+    std::vector<Int> order(static_cast<std::size_t>(q));
+    std::iota(order.begin(), order.end(), Int(0));
+    const double doubtful = std::sqrt(double(std::numeric_limits<Real<T>>::epsilon()));
+    Int taken = 0;
+    for (; taken < std::min(p, q); ++taken) {
+        const Int best = Int(std::max_element(length.begin() + taken, length.end()) - length.begin());
+        if (best != taken) {
+            std::swap(order[taken], order[best]);
+            std::swap(length[taken], length[best]);
+            std::swap(computed[taken], computed[best]);
+            std::swap_ranges(W.data() + taken * p, W.data() + (taken + 1) * p, W.data() + best * p);
+        }
+        T* y = W.data() + taken * p;
+        const double ny = norm(y, p);
+        if (!(ny > dep_tol)) break;
+        for (Int i = 0; i < p; ++i) y[i] = divide(y[i], ny);
+        for (Int col = taken + 1; col < q; ++col) {            // the columns not yet taken lose their part along y
+            T* z = W.data() + col * p;
+            const T c = inner(y, z, p);
+            for (Int i = 0; i < p; ++i) z[i] -= mul(y[i], c);
+            if (length[col] == 0) continue;
+            const double part = square(c) / (length[col] * length[col]);
+            double left = length[col] * std::sqrt(std::max(0.0, 1.0 - part));
+            if (left <= doubtful * computed[col]) left = computed[col] = norm(z, p);
+            length[col] = left;
+        }
+    }
+    std::sort(order.begin() + taken, order.end());
+    return order;
+}
+
+// The factorization in the natural order, which costs least and is nearly always good; when its basis is suspect, once
+// more in the pivoted order.  Numbers of columns in the result are those of V.
+template <class T>
+HuangOf<T> huang_factor(Int p, Int q, const T* V, Int ldv, double dep_tol) {
+    HuangOf<T> f = huang_in_order(p, q, V, ldv, dep_tol);
+    const double limit = f.dependent.empty() ? Precision<Real<T>>::suspect_full : Precision<Real<T>>::suspect_dependent;
+    if (q < 2 || basis_margin(f, V, ldv) >= limit) return f;
+
+    const std::vector<Int> order = pivoted_order(p, q, V, ldv, dep_tol);
+    std::vector<T> W(count(p, q));
+    for (Int j = 0; j < q; ++j) std::copy_n(V + order[j] * ldv, p, W.data() + j * p);
+    const HuangOf<T> g = huang_in_order(p, q, W.data(), std::max<Int>(1, p), dep_tol, false);
+    f.rank = g.rank, f.ldr = g.ldr, f.Q = g.Q;
+    for (Int j = 0; j < q; ++j) std::copy_n(g.R.data() + j * g.ldr, g.ldr, f.R.data() + order[j] * f.ldr);
+    f.columns.clear(), f.dependent.clear();
+    for (Int j : g.columns) f.columns.push_back(order[j]);
+    for (Int j : g.dependent) f.dependent.push_back(order[j]);
     std::sort(f.dependent.begin(), f.dependent.end());
     return f;
 }

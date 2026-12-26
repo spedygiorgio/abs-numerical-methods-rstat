@@ -87,6 +87,12 @@ struct IterativeOptions {
     bool reorth_first = false;
     // ABS forms only: extra applications of H (reprojection, see core.hpp Options).
     int reprojections = 0;
+    // The same, but only where needed (core.hpp Options::reproject_kappa): 0 = off, otherwise >= 1.2, and `reprojections`
+    // is ignored.  The length used is the one of the subclass (p^T A p, ||A p||^2, or p^T p for ABS-Craig).  Knowing it for z
+    // costs nothing: by Pythagoras it is that of p plus those of the parts removed.  A repeated step costs one more
+    // application of H and one more product with A.  When even the second projection leaves nothing new, ABS-Craig starts
+    // again from its last point, and the others stop.
+    double reproject_kappa = 0.0;
     // ABS forms only: the iteration stops (Krylov space exhausted) when ||s|| <= dep_tol ||u||.
     double dep_tol = 1e-14;
     // Optional observer called after every iteration with (iteration, x, r), where r is the
@@ -106,6 +112,7 @@ struct IterativeResult {
     std::size_t memory_doubles = 0;// peak size of the work vectors (x and b excluded), in doubles
     double seconds = 0.0;          // wall-clock time of the solve
     std::string message;
+    std::size_t reprojected = 0;   // ABS forms only: steps repeated because of reproject_kappa
 };
 
 namespace detail_krylov {
@@ -410,21 +417,42 @@ IterativeResult abs_krylov(const Op& A, const Vector& b, AbsKrylov kind, Iterati
     R.history.push_back(1.0);
     if (scale == 0.0) { R.converged = true; R.seconds = since(t0); return R; }
     BestPoint best(n);
+    detail::check_kappa(opt.reproject_kappa);
+    const bool adaptive = opt.reproject_kappa > 0.0;
+    if (adaptive) opt.reprojections = 0;
+    std::vector<double> weight;               // adaptive rule only, one per correction in H, see below
 
     for (std::size_t it = 1; it <= max_iter; ++it) {
         // ---- search direction p = H^T z ----
-        Vector p = H.apply_transpose(z);
+        double removed = 0.0;
+        Vector p = adaptive ? H.apply_transpose(z, weight, removed) : H.apply_transpose(z);
         for (int t = 0; t < opt.reprojections; ++t) p = H.apply_transpose(p);
+        // ---- adaptive reprojection ----
+        // The length of the subclass is mu(q) = q^T A q (ABS-CG) or ||A q||^2, and in it z is the sum of orthogonal parts:
+        //     z = p + sum_j c_j g_j ,  c_j = s_j^T z ,  g_j = p_j / (z_j^T s_j) ,  mu(p_j) = z_j^T s_j
+        // so mu(z) = mu(p) + sum_j c_j^2 / (z_j^T s_j), without a product with A.
+        Vector Ap = matvec(A, p);
+        ++R.matvecs;
+        if (adaptive) {
+            const auto mu = [&] { return std::fabs(kind == AbsKrylov::ConjugateDirection ? dot(p, Ap) : dot(Ap, Ap)); };
+            const double first = mu();         // with fabs: ABS-CG is also used with indefinite matrices
+            if (first <= std::fabs(first + removed) / opt.reproject_kappa) {
+                p = H.apply_transpose(p);
+                Ap = matvec(A, p);
+                ++R.matvecs, ++R.reprojected;
+                if (mu() < first / opt.reproject_kappa) {
+                    R.message = "Krylov space exhausted (the new direction depends on the previous ones)";
+                    break;
+                }
+            }
+        }
         // ---- scaling vector v and u = A^T v; Ap = A p ----
-        Vector Ap, v, u;
+        Vector v, u;
         if (kind == AbsKrylov::ConjugateDirection) {
-            Ap = matvec(A, p);                 // A symmetric: A^T p = A p, so u = Ap and v = p
-            ++R.matvecs;
-            u = Ap;
+            u = Ap;                            // A symmetric: A^T p = A p, so u = Ap and v = p
         } else {
-            Ap = matvec(A, p);
             u = matTvec(A, Ap);                // v = A p,  u = A^T A p
-            R.matvecs += 2;
+            ++R.matvecs;
         }
         const Vector& vref = (kind == AbsKrylov::ConjugateDirection) ? p : Ap;
         // ---- s = H u: the part of the new scaled equation not implied by the previous ones ----
@@ -447,7 +475,9 @@ IterativeResult abs_krylov(const Op& A, const Vector& b, AbsKrylov kind, Iterati
         for (double& t : p) t /= ws;
         H.S.push_back(std::move(s));
         H.G.push_back(std::move(p));
+        if (adaptive) weight.push_back(1.0 / ws);
         if (opt.window && H.S.size() > opt.window) {             // truncated ABS: forget the oldest
+            if (adaptive) weight.erase(weight.begin());
             H.S.erase(H.S.begin());
             H.G.erase(H.G.begin());
         }
@@ -461,7 +491,7 @@ IterativeResult abs_krylov(const Op& A, const Vector& b, AbsKrylov kind, Iterati
         if (opt.observer) opt.observer(it, R.x, r);
         if (norm(z) <= opt.tol * scale) { R.converged = true; break; }
         if (!std::isfinite(R.history.back())) { R.message = "overflow: the problem is too ill conditioned"; break; }
-        if (opt.restart && H.S.size() == opt.restart) { H.S.clear(); H.G.clear(); }  // restart: H = I
+        if (opt.restart && H.S.size() == opt.restart) { H.S.clear(); H.G.clear(); weight.clear(); }  // restart: H = I
     }
     if (!R.converged) R.x = std::move(best.x);
     R.seconds = since(t0);
@@ -561,18 +591,55 @@ IterativeResult abs_craig(const Op& A, const Vector& b, IterativeOptions opt = {
     for (std::size_t i = 0; i < m; ++i) r[i] = -b[i];          // ABS convention r = A x - b
     LowRankAbaffian H(n);
     std::vector<Vector> Ta, Tc;                                // T = I - sum a_j c_j^T
+    detail::check_kappa(opt.reproject_kappa);
+    const bool adaptive = opt.reproject_kappa > 0.0;
+    if (adaptive) opt.reprojections = 0;
+    std::vector<double> weight;                                // as in abs_krylov
+    double last_restart = 2.0 * norm(b);                       // residual when the vectors were last discarded
     BestPoint best(n);
     const double scale = norm(b);
     R.history.push_back(1.0);
     if (scale == 0.0) { R.converged = true; R.seconds = since(t0); return R; }
     for (std::size_t it = 1; it <= max_iter; ++it) {
         const Vector t = r;                                    // t_i = r_i (copy: r changes below)
-        Vector y = t;                                          // y = T t (plain sum: exact form)
-        for (std::size_t j = 0; j < Ta.size(); ++j) {
-            const double c = dot(Tc[j], t);
-            for (std::size_t k = 0; k < m; ++k) y[k] -= c * Ta[j][k];
-        }
+        double removed = 0.0;                                  // sum of the squared lengths of the parts removed
+        const auto T = [&](const Vector& in) {                 // T in (plain sum: exact form)
+            Vector out = in;
+            for (std::size_t j = 0; j < Ta.size(); ++j) {
+                const double c = dot(Tc[j], in);
+                if (adaptive) removed += c * c * weight[j];
+                for (std::size_t k = 0; k < m; ++k) out[k] -= c * Ta[j][k];
+            }
+            return out;
+        };
+        Vector y = T(t);                                       // y = T t
+        for (int q = 0; q < opt.reprojections; ++q) y = T(y);
         Vector p = matTvec(A, y);
+        if (adaptive) {                                        // the directions are orthogonal: mu(p) = p^T p
+            const double first = dot(p, p);
+            if (first <= (first + removed) / opt.reproject_kappa) {
+                y = T(y);
+                p = matTvec(A, y);
+                ++R.matvecs, ++R.reprojected;
+                if (dot(p, p) < first / opt.reproject_kappa) {
+                    // No new direction is left, but rounding errors may have kept the residual above the tolerance.  Start again
+                    // from x with its true residual, as in iterative refinement, as long as this makes the residual smaller.
+                    r = matvec(A, R.x);
+                    ++R.matvecs;
+                    for (std::size_t i = 0; i < m; ++i) r[i] -= b[i];
+                    best.see(R.x, norm(r) / scale);
+                    if (norm(r) <= opt.tol * scale) { R.converged = true; break; }
+                    if (norm(r) <= 0.5 * last_restart) {
+                        last_restart = norm(r);
+                        H.S.clear(), H.G.clear(), Ta.clear(), Tc.clear(), weight.clear();
+                        --it;                                  // no step was made
+                        continue;
+                    }
+                    R.message = "Krylov space exhausted (the new direction depends on the previous ones)";
+                    break;
+                }
+            }
+        }
         Vector s = H.apply(p);
         for (int q = 0; q < opt.reprojections; ++q) s = H.apply(s);
         const double np = norm(p), ns = norm(s);
@@ -591,6 +658,7 @@ IterativeResult abs_craig(const Op& A, const Vector& b, IterativeOptions opt = {
         H.G.push_back(std::move(p));
         Ta.push_back(std::move(y));
         Tc.push_back(As);
+        if (adaptive) weight.push_back(1.0 / ws);
         R.memory_doubles = std::max(R.memory_doubles, H.memory_doubles() + 2 * m * Ta.size() + n + 3 * m);
         R.iterations = it;
         R.history.push_back(norm(r) / scale);
@@ -598,7 +666,7 @@ IterativeResult abs_craig(const Op& A, const Vector& b, IterativeOptions opt = {
         if (opt.observer) opt.observer(it, R.x, r);
         if (norm(r) <= opt.tol * scale) { R.converged = true; break; }
         if (!std::isfinite(R.history.back())) { R.message = "overflow: the problem is too ill conditioned"; break; }
-        if (opt.restart && H.S.size() == opt.restart) { H.S.clear(); H.G.clear(); Ta.clear(); Tc.clear(); }
+        if (opt.restart && H.S.size() == opt.restart) { H.S.clear(); H.G.clear(); Ta.clear(); Tc.clear(); weight.clear(); }
     }
     if (!R.converged) R.x = std::move(best.x);
     R.seconds = since(t0);

@@ -118,7 +118,7 @@ as_stored <- function(method, restart, reorthogonalize) {
 #' | `"abs-cg"` | as `"cg"` | 1 | 2 per iteration |
 #' | `"abs-gmres"` | as `"gmres"` | 2 | 2 per iteration |
 #' | `"abs-lsqr"` | as `"lsqr"` | 3 | 2 per iteration |
-#' | `"abs-craig"` | as `"craig"` | 3 | 4 per iteration |
+#' | `"abs-craig"` | as `"craig"` | 3 or 4 | 4 per iteration |
 #' | `"fridman"` | `A` symmetric, also indefinite | 1 | none |
 #' | `"bicg"` | `A` square | 2 | none |
 #'
