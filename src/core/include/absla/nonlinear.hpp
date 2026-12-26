@@ -534,24 +534,13 @@ inline bool newton_step(Evaluator& ev, Vector& x) {
 
 }  // namespace detail_nl
 
-// ------------------------------------------------------------------------------------------------
-// The driver: major iterations, stopping criteria and the optional halving line search.
-//
-//   NonlinearResult r = solve_nonlinear(sys, x0, NonlinearMethod::ImplicitLU);
-//
-// keep_iterates = true stores every x_k in r.iterates (for tests and plots).
-// ------------------------------------------------------------------------------------------------
-inline NonlinearResult solve_nonlinear(const NonlinearSystem& sys, Vector x0, NonlinearMethod method,
-                                       NonlinearOptions opt = {}, bool keep_iterates = false) {
-    using namespace detail_nl;
-    if (sys.n == 0 || x0.size() != sys.n || !sys.f)
-        throw std::invalid_argument("solve_nonlinear: inconsistent system / starting point");
-    // Reduced finite differences only make sense for the methods with an explicit basis.
-    if (opt.derivatives == Derivatives::ReducedFiniteDifference &&
-        method != NonlinearMethod::ImplicitLU && method != NonlinearMethod::HuangOrthonormal)
-        opt.derivatives = Derivatives::FiniteDifference;
-    const bool frozen = opt.row_point == RowPoint::Frozen;
+// The part that does not depend on the method: the major iterations, the stopping criteria and the optional halving
+// line search.  sweep(evaluator, x) replaces x by the next major iterate and returns false on a breakdown.
+namespace detail_nl {
 
+template <class Sweep>
+NonlinearResult iterate(const NonlinearSystem& sys, Vector x0, const NonlinearOptions& opt, bool keep_iterates,
+                        Sweep sweep) {
     NonlinearResult res;
     auto t0 = std::chrono::steady_clock::now();
     Evaluator ev(sys, opt, res.stats);
@@ -575,13 +564,7 @@ inline NonlinearResult solve_nonlinear(const NonlinearSystem& sys, Vector x0, No
     for (int it = 1; it <= opt.max_iter; ++it) {
         Vector xold = x;
         bool ok = true;
-        switch (method) {
-            case NonlinearMethod::Huang: ok = sweep_huang(ev, x, false, frozen); break;
-            case NonlinearMethod::ModifiedHuang: ok = sweep_huang(ev, x, true, frozen); break;
-            case NonlinearMethod::HuangOrthonormal: ok = sweep_huang_orthonormal(ev, x, frozen); break;
-            case NonlinearMethod::ImplicitLU: ok = sweep_implicit_lu(ev, x, frozen); break;
-            case NonlinearMethod::Newton: ok = newton_step(ev, x); break;
-        }
+        ok = sweep(ev, x);
         res.stats.iterations = it;
         if (!ok) { x = xold; return finish(NonlinearStop::Breakdown); }
         double fnew = inf_norm(ev.F(x));
@@ -612,6 +595,36 @@ inline NonlinearResult solve_nonlinear(const NonlinearSystem& sys, Vector x0, No
         fn = fnew;
     }
     return finish(NonlinearStop::MaxIterations);
+}
+
+}  // namespace detail_nl
+
+// ------------------------------------------------------------------------------------------------
+// The driver: major iterations, stopping criteria and the optional halving line search.
+//
+//   NonlinearResult r = solve_nonlinear(sys, x0, NonlinearMethod::ImplicitLU);
+//
+// keep_iterates = true stores every x_k in r.iterates (for tests and plots).
+// ------------------------------------------------------------------------------------------------
+inline NonlinearResult solve_nonlinear(const NonlinearSystem& sys, Vector x0, NonlinearMethod method,
+                                       NonlinearOptions opt = {}, bool keep_iterates = false) {
+    using namespace detail_nl;
+    if (sys.n == 0 || x0.size() != sys.n || !sys.f)
+        throw std::invalid_argument("solve_nonlinear: inconsistent system / starting point");
+    // Reduced finite differences only make sense for the methods with an explicit basis.
+    if (opt.derivatives == Derivatives::ReducedFiniteDifference &&
+        method != NonlinearMethod::ImplicitLU && method != NonlinearMethod::HuangOrthonormal)
+        opt.derivatives = Derivatives::FiniteDifference;
+    const bool frozen = opt.row_point == RowPoint::Frozen;
+    return iterate(sys, std::move(x0), opt, keep_iterates, [&](Evaluator& ev, Vector& x) {
+        switch (method) {
+            case NonlinearMethod::Huang: return sweep_huang(ev, x, false, frozen);
+            case NonlinearMethod::ModifiedHuang: return sweep_huang(ev, x, true, frozen);
+            case NonlinearMethod::HuangOrthonormal: return sweep_huang_orthonormal(ev, x, frozen);
+            case NonlinearMethod::ImplicitLU: return sweep_implicit_lu(ev, x, frozen);
+            default: return newton_step(ev, x);
+        }
+    });
 }
 
 }  // namespace absla

@@ -20,6 +20,8 @@
    \code{\link[=absp_lp]{absp_lp()}} \tab linear programming \cr
    \code{\link[=absp_stochastic]{absp_stochastic()}} \tab the law of the solution of a system with a random right-hand side \cr
    \code{\link[=absp_sparse_solve]{absp_sparse_solve()}} \tab \verb{A x = b} for a sparse matrix of any shape and rank \cr
+   \code{\link[=absp_sparse_lstsq]{absp_sparse_lstsq()}}, \code{\link[=absp_sparse_minnorm]{absp_sparse_minnorm()}} \tab least squares and minimum norm for band and staircase matrices \cr
+   \code{\link[=absp_banded_solve]{absp_banded_solve()}}, \code{\link[=absp_banded_rows]{absp_banded_rows()}} \tab \verb{A x = b} for a band matrix, also with full rows and columns at the end \cr
    \code{\link[=absp_krylov]{absp_krylov()}} \tab iterative methods: CG, GMRES, LSQR, Craig and their ABS forms \cr
    \code{\link[=absp_sparse_kkt]{absp_sparse_kkt()}} \tab sparse quadratic programming with few equality constraints \cr
    \code{\link[=absp_minimize]{absp_minimize()}} \tab minimum of a smooth function under linear constraints \cr

@@ -326,6 +326,50 @@ static SEXP bind_sparse_solve(SEXP A_r, SEXP b, SEXP pivoting, SEXP dep_tol, SEX
     return list;
 }
 
+static SEXP bind_sparse_lstsq(SEXP A_r, SEXP b, SEXP dep_tol) {
+    const sparse_rows A = as_sparse_rows(A_r);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)A.n));
+    double residual = R_NaN;
+    absp_int rank = 0;
+    const int status = absp_dsparse_lstsq(A.m, A.n, A.row_ptr, A.col, A.val, REAL(b), asReal(dep_tol), REAL(x), &residual, &rank);
+    const char *names[] = {"x", "rank", "residual", NULL};
+    SEXP rank_r = PROTECT(count(rank)), residual_r = PROTECT(ScalarReal(residual));
+    SEXP results[] = {x, rank_r, residual_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(3);
+    return list;
+}
+
+static SEXP bind_sparse_minnorm(SEXP A_r, SEXP b, SEXP dep_tol, SEXP res_tol) {
+    const sparse_rows A = as_sparse_rows(A_r);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)A.n));
+    absp_int rank = 0;
+    const int status = absp_dsparse_minnorm(A.m, A.n, A.row_ptr, A.col, A.val, REAL(b), asReal(dep_tol), asReal(res_tol), REAL(x),
+                                            NULL, &rank);
+    const char *names[] = {"x", "rank", NULL};
+    SEXP rank_r = PROTECT(count(rank));
+    SEXP results[] = {x, rank_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(2);
+    return list;
+}
+
+/* The last p columns and the last q rows are matrices, with no columns or no rows if there is no border. */
+static SEXP bind_banded_solve(SEXP kl, SEXP ku, SEXP ab, SEXP last_cols, SEXP last_rows, SEXP b, SEXP dep_tol, SEXP res_tol) {
+    const absp_int m = XLENGTH(b), q = nrows(last_rows), p = ncols(last_cols), n = (absp_int)ncols(ab) + p;
+    SEXP x = PROTECT(nan_vector((R_xlen_t)n));
+    absp_int rank = 0;
+    const int status = absp_dbanded_solve(m, n, asInteger(kl), asInteger(ku), q, p, REAL(ab), nrows(ab), REAL(last_cols),
+                                          leading(m - q), REAL(last_rows), leading(q), REAL(b), asReal(dep_tol), asReal(res_tol),
+                                          REAL(x), &rank);
+    const char *names[] = {"x", "rank", NULL};
+    SEXP rank_r = PROTECT(count(rank));
+    SEXP results[] = {x, rank_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(2);
+    return list;
+}
+
 static SEXP bind_sparse_kkt(SEXP G_r, SEXP g, SEXP C_r, SEXP c, SEXP tol, SEXP dep_tol, SEXP max_iter) {
     const sparse_rows G = as_sparse_rows(G_r), C = as_sparse_rows(C_r);
     SEXP x = PROTECT(nan_vector((R_xlen_t)G.n)), multipliers = PROTECT(nan_vector((R_xlen_t)C.m));
@@ -461,6 +505,36 @@ static SEXP bind_krylov(SEXP method, SEXP A_r, SEXP m, SEXP n, SEXP b, SEXP tol,
     SEXP results[] = {x, iterations_r, residual_r, history};
     SEXP list = answer(status, names, results);
     UNPROTECT(4);
+    return list;
+}
+
+/* ---- band matrix, one row at a time ----------------------------------------------------------------- */
+
+typedef struct {
+    r_calls calls;
+    SEXP f; /* f(NULL, i) = row i, counted from 1: n numbers */
+    absp_int n;
+} rows_data;
+
+static int call_row(absp_int i, double *a, void *data) {
+    rows_data *r = (rows_data *)data;
+    r_call c = {r->f, NULL, NULL, 0, 0, (R_xlen_t)r->n, (int)i + 1, a};
+    return call_r(&r->calls, &c);
+}
+
+static SEXP bind_banded_rows(SEXP f, SEXP b, SEXP n_r, SEXP kl, SEXP ku, SEXP q, SEXP p, SEXP dep_tol, SEXP res_tol) {
+    const absp_int m = XLENGTH(b), n = asInteger(n_r);
+    SEXP x = PROTECT(nan_vector((R_xlen_t)n));
+    rows_data r = {{PROTECT(R_MakeUnwindCont()), 0}, f, n};
+    absp_int rank = 0;
+    const int status = absp_dbanded_rows(m, n, asInteger(kl), asInteger(ku), asInteger(q), asInteger(p), call_row, &r, REAL(b),
+                                         asReal(dep_tol), asReal(res_tol), REAL(x), &rank);
+    finish_jump(&r.calls);
+    const char *names[] = {"x", "rank", NULL};
+    SEXP rank_r = PROTECT(count(rank));
+    SEXP results[] = {x, rank_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(3);
     return list;
 }
 
@@ -857,6 +931,10 @@ static const R_CallMethodDef entries[] = {
     ENTRY(bind_lp, 6),
     ENTRY(bind_stochastic, 9),
     ENTRY(bind_sparse_solve, 5),
+    ENTRY(bind_sparse_lstsq, 3),
+    ENTRY(bind_sparse_minnorm, 4),
+    ENTRY(bind_banded_solve, 8),
+    ENTRY(bind_banded_rows, 9),
     ENTRY(bind_sparse_kkt, 7),
     ENTRY(bind_sparse_secant, 5),
     ENTRY(bind_krylov, 8),

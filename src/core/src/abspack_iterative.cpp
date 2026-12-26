@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "absla/banded.hpp"
+#include "absla/banded_qr.hpp"
 #include "absla/feasible_direction.hpp"
 #include "absla/kkt_sparse.hpp"
 #include "absla/conjugate_type.hpp"
@@ -116,6 +118,70 @@ bool satisfies(const absla::SparseMatrix& A, const Vector& x, const Vector& b, d
     for (std::size_t i = 0; i < A.rows; ++i)
         if (!absla::detail::equation_holds(A.row_dot(i, x.data()) - b[i], b[i], A.row_norm(i), nx, res_tol)) return false;
     return true;
+}
+
+// ---- band matrices ----------------------------------------------------------------------------------
+
+// The arguments 1 to 6 of the two functions on band matrices.
+absla::BandShape read_shape(Int m, Int n, Int kl, Int ku, Int border_rows, Int border_cols) {
+    require(m >= 0, 1, "m must be >= 0");
+    require(n >= 0, 2, "n must be >= 0");
+    require(kl >= 0, 3, "kl must be >= 0");
+    require(ku >= 0, 4, "ku must be >= 0");
+    require(border_rows >= 0 && border_rows <= m, 5, "border_rows must be between 0 and m");
+    require(border_cols >= 0 && border_cols <= n, 6, "border_cols must be between 0 and n");
+    absla::BandShape shape;
+    shape.rows = static_cast<std::size_t>(m), shape.cols = static_cast<std::size_t>(n);
+    shape.kl = static_cast<std::size_t>(kl), shape.ku = static_cast<std::size_t>(ku);
+    shape.border_rows = static_cast<std::size_t>(border_rows), shape.border_cols = static_cast<std::size_t>(border_cols);
+    return shape;
+}
+// Solves with the rows written by row(i, a), and copies the result.
+template <class Row>
+void solve_band(const absla::BandShape& shape, Row&& row, const Vector& rhs, double dep_tol, double res_tol, double* x, Int* rank) {
+    absla::BandedOptions opt;
+    opt.dep_tol = one_by_one_tol(dep_tol);
+    opt.res_tol = abspack::default_res_tol(res_tol);
+    absla::BandedResult r;
+    try {
+        r = absla::solve_banded_rows(shape, row, rhs, opt);
+    } catch (const std::invalid_argument&) {       // the arguments are right: a number became too large
+        std::fill_n(x, shape.cols, kNaN);
+        throw Problem{ABSP_NOT_CONVERGED, "NaN, infinity or overflow during the elimination"};
+    }
+    if (rank) *rank = Int(r.rank);
+    if (!r.compatible) {
+        std::fill_n(x, shape.cols, kNaN);
+        throw Problem{ABSP_INCOMPATIBLE, "the equations are incompatible: row " + std::to_string(r.dependent_rows.back()) +
+                                             " (counted from 0) contradicts the previous ones"};
+    }
+    std::copy(r.x.begin(), r.x.end(), x);
+    if (!all_finite(r.x)) throw Problem{ABSP_NOT_CONVERGED, "overflow in the solution"};
+}
+
+// The end of the two functions that use banded_qr.hpp: runs `solve` and copies the result.
+template <class Solve>
+int banded_qr(Solve&& solve, std::size_t n, double* x, double* residual, Int* rank) {
+    absla::BandedQrResult r;
+    bool good = true;
+    try {
+        r = solve();
+        good = all_finite(r.x);
+    } catch (const std::invalid_argument&) {       // the arguments are right: a number became too large
+        good = false;
+    }
+    if (!good) {
+        std::fill_n(x, n, kNaN);
+        throw Problem{ABSP_NOT_CONVERGED, "overflow during the factorization"};
+    }
+    if (rank) *rank = Int(r.rank);
+    if (residual) *residual = r.residual_norm;
+    if (!r.compatible) {
+        std::fill_n(x, n, kNaN);
+        throw Problem{ABSP_INCOMPATIBLE, absp_status_string(ABSP_INCOMPATIBLE)};
+    }
+    std::copy(r.x.begin(), r.x.end(), x);
+    return ABSP_OK;
 }
 
 // ---- iterative methods --------------------------------------------------------------------------------
@@ -342,6 +408,113 @@ int absp_dsparse_solve(absp_int m, absp_int n, const absp_int* row_ptr, const ab
         }
         std::copy(r.x.begin(), r.x.end(), x);
         if (!good) throw Problem{ABSP_NOT_CONVERGED, "rounding errors are too large: x does not satisfy all the equations"};
+        return ABSP_OK;
+    });
+}
+
+int absp_dsparse_lstsq(absp_int m, absp_int n, const absp_int* row_ptr, const absp_int* col, const double* val, const double* b,
+                       double dep_tol, double* x, double* residual, absp_int* rank) {
+    return guarded([&]() -> int {
+        require(m >= 0, 1, "m must be >= 0");
+        require(n >= 0, 2, "n must be >= 0");
+        const absla::SparseMatrix A = read_sparse(m, n, row_ptr, col, val, 3);
+        check_input(b, m, 1, m, 6, "b is NULL or contains NaN or infinity");
+        require(!std::isnan(dep_tol), 7, "dep_tol is NaN");
+        check_output(x, n, 1, 8, "x is NULL");
+        absla::BandedQrOptions opt;
+        if (dep_tol >= 0) opt.dep_tol = dep_tol;
+        return banded_qr([&] { return absla::least_squares_banded(A, Vector(b, b + m), opt); }, A.cols, x, residual, rank);
+    });
+}
+
+int absp_dsparse_minnorm(absp_int m, absp_int n, const absp_int* row_ptr, const absp_int* col, const double* val, const double* b,
+                         double dep_tol, double res_tol, double* x, double* residual, absp_int* rank) {
+    return guarded([&]() -> int {
+        require(m >= 0, 1, "m must be >= 0");
+        require(n >= 0, 2, "n must be >= 0");
+        const absla::SparseMatrix A = read_sparse(m, n, row_ptr, col, val, 3);
+        check_input(b, m, 1, m, 6, "b is NULL or contains NaN or infinity");
+        require(!std::isnan(dep_tol), 7, "dep_tol is NaN");
+        require(!std::isnan(res_tol), 8, "res_tol is NaN");
+        check_output(x, n, 1, 9, "x is NULL");
+        absla::BandedQrOptions opt;
+        if (dep_tol >= 0) opt.dep_tol = dep_tol;
+        opt.res_tol = abspack::default_res_tol(res_tol);
+        return banded_qr([&] { return absla::minimum_norm_banded(A, Vector(b, b + m), opt); }, A.cols, x, residual, rank);
+    });
+}
+
+int absp_dbanded_solve(absp_int m, absp_int n, absp_int kl, absp_int ku, absp_int border_rows, absp_int border_cols, const double* ab,
+                       absp_int ldab, const double* last_cols, absp_int ldc, const double* last_rows, absp_int ldr, const double* b,
+                       double dep_tol, double res_tol, double* x, absp_int* rank) {
+    return guarded([&]() -> int {
+        const absla::BandShape shape = read_shape(m, n, kl, ku, border_rows, border_cols);
+        const std::size_t mb = shape.band_rows(), nb = shape.band_cols();
+        require(ldab > kl && ldab - kl > ku, 8, "ldab must be >= kl + ku + 1");
+        check_ld(ldc, m - border_rows, 10, "ldc must be >= max(1, m - border_rows)");
+        check_ld(ldr, border_rows, 12, "ldr must be >= max(1, border_rows)");
+        const auto place = [&](std::size_t i, std::size_t j) { return ku + Int(i) - Int(j) + Int(j) * ldab; };
+        for (std::size_t i = 0; i < mb; ++i)
+            for (std::size_t j = shape.begin(i); j < shape.end(i); ++j)
+                require(ab != nullptr && std::isfinite(ab[place(i, j)]), 7, "ab is NULL or contains NaN or infinity");
+        check_input(last_cols, m - border_rows, border_cols, ldc, 9, "last_cols is NULL or contains NaN or infinity");
+        check_input(last_rows, border_rows, n, ldr, 11, "last_rows is NULL or contains NaN or infinity");
+        check_input(b, m, 1, m, 13, "b is NULL or contains NaN or infinity");
+        require(!std::isnan(dep_tol), 14, "dep_tol is NaN");
+        require(!std::isnan(res_tol), 15, "res_tol is NaN");
+        check_output(x, n, 1, 16, "x is NULL");
+
+        const Vector rhs(b, b + m);
+        solve_band(shape, [&](std::size_t i, double* a) {
+            if (i >= mb) {
+                for (Int j = 0; j < n; ++j) a[j] = last_rows[Int(i - mb) + j * ldr];
+                return;
+            }
+            for (std::size_t j = shape.begin(i); j < shape.end(i); ++j) a[j] = ab[place(i, j)];
+            for (Int e = 0; e < border_cols; ++e) a[nb + std::size_t(e)] = last_cols[Int(i) + e * ldc];
+        }, rhs, dep_tol, res_tol, x, rank);
+
+        // Does x satisfy all the equations, with the tolerance used for the redundant ones?
+        const double nx = absla::norm(x, shape.cols), tol = abspack::default_res_tol(res_tol);
+        for (std::size_t i = 0; i < shape.rows; ++i) {
+            double r = -b[i], size = 0;
+            const auto add = [&](double a, std::size_t j) { r += a * x[j], size = std::hypot(size, a); };
+            if (i >= mb)
+                for (Int j = 0; j < n; ++j) add(last_rows[Int(i - mb) + j * ldr], std::size_t(j));
+            else {
+                for (std::size_t j = shape.begin(i); j < shape.end(i); ++j) add(ab[place(i, j)], j);
+                for (Int e = 0; e < border_cols; ++e) add(last_cols[Int(i) + e * ldc], nb + std::size_t(e));
+            }
+            if (!absla::detail::equation_holds(r, b[i], size, nx, tol))
+                throw Problem{ABSP_NOT_CONVERGED, "rounding errors are too large: x does not satisfy all the equations"};
+        }
+        return ABSP_OK;
+    });
+}
+
+int absp_dbanded_rows(absp_int m, absp_int n, absp_int kl, absp_int ku, absp_int border_rows, absp_int border_cols, absp_drow row,
+                      void* data, const double* b, double dep_tol, double res_tol, double* x, absp_int* rank) {
+    return guarded([&]() -> int {
+        const absla::BandShape shape = read_shape(m, n, kl, ku, border_rows, border_cols);
+        const std::size_t mb = shape.band_rows();
+        require(row != nullptr || m == 0 || n == 0, 7, "row is NULL");
+        check_input(b, m, 1, m, 9, "b is NULL or contains NaN or infinity");
+        require(!std::isnan(dep_tol), 10, "dep_tol is NaN");
+        require(!std::isnan(res_tol), 11, "res_tol is NaN");
+        check_output(x, n, 1, 12, "x is NULL");
+        const Vector rhs(b, b + m);
+        solve_band(shape, [&](std::size_t i, double* a) {
+            if (row(Int(i), a, data) != 0) stopped();
+            const auto check = [&](std::size_t begin, std::size_t end) {
+                for (std::size_t j = begin; j < end; ++j)
+                    if (!std::isfinite(a[j])) {
+                        std::fill_n(x, n, kNaN);
+                        throw Problem{ABSP_NOT_CONVERGED, "row " + std::to_string(i) + " (counted from 0) contains NaN or infinity"};
+                    }
+            };
+            if (i >= mb) check(0, shape.cols);
+            else check(shape.begin(i), shape.end(i)), check(shape.band_cols(), shape.cols);
+        }, rhs, dep_tol, res_tol, x, rank);
         return ABSP_OK;
     });
 }

@@ -63,6 +63,10 @@ remotes::install_github("spedygiorgio/abs-numerical-methods-rstat", build_vignet
 | `absp_lp(A, b, c, upper)` | minimise `c'x` with `A x = b`, `0 <= x <= upper` | `x, y, objective, iterations` |
 | `absp_stochastic(A, b, b_cov)` | mean and covariance of the solution when `b` is random; also conditioning of a normal law on `A x = b` | `x, cov, G, rank` |
 | `absp_sparse_solve(A, b)` | `A x = b`, sparse `A` (package Matrix) of any shape and rank | `x, rank` |
+| `absp_sparse_lstsq(A, b)` | least squares for a sparse `A` whose nonzeros are close together (bands, splines), any rank | `x, rank, residual` |
+| `absp_sparse_minnorm(A, b)` | minimum norm, for the same matrices | `x, rank` |
+| `absp_banded_solve(kl, ku, AB, b, last_cols, last_rows)` | `A x = b`, `A` a band, optionally with full columns and rows at the end; any shape and rank | `x, rank` |
+| `absp_banded_rows(row, b, kl, ku)` | the same, with the rows computed by a function and not stored | `x, rank` |
 | `absp_krylov(A, b, method)` | iterative: `"cg"`, `"gmres"`, `"lsqr"`, `"craig"` and the ABS forms `"abs-cg"`...; `"fridman"` for symmetric indefinite matrices, `"bicg"`; `A` may be a function | `x, iterations, residual, history` |
 | `absp_sparse_kkt(G, g, C, c)` | as `absp_kkt`, for sparse matrices and few constraints | `x, multipliers, rank, iterations` |
 | `absp_minimize(f, x0, gradient, A, b, C, d)` | minimise a smooth `f(x)` with `A x = b`, `C x <= d`; gradient optional | `x, y, z, value, iterations, evaluations` |

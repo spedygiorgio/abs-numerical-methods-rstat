@@ -432,6 +432,63 @@ ABSP_API int absp_dsparse_solve(absp_int m, absp_int n,
                                 const double *b, int pivoting, double dep_tol, double res_tol,
                                 double *x, absp_int *rank, absp_int *entries);
 
+/* Solve A x = b, with A a BORDERED BAND matrix, m x n, of any shape and rank, by the implicit LX algorithm with a moving
+ * window.  Since 2.3.0.
+ *        A = [ B  E ]    B band: b_ij = 0 unless i - kl <= j <= i + ku
+ *            [ C    ]    E the last border_cols columns, C the last border_rows rows, both full
+ * With border_rows = border_cols = 0 it is a band matrix.  B may be singular.  kl and ku may be larger than the matrix.
+ *   ab, ldab    B, (m - border_rows) x (n - border_cols), as in LAPACK's dgbmv: b_ij is ab[ku + i - j + j*ldab], ldab >= kl+ku+1.
+ *               The places that do not belong to B are not read.
+ *   last_cols   E, (m - border_rows) x border_cols, by columns, ldc >= max(1, m - border_rows).  NULL if border_cols = 0.
+ *   last_rows   C, border_rows x n, by columns, ldr >= max(1, border_rows).  The corner is here.  NULL if border_rows = 0.
+ *   x, rank     as in absp_dsolve: x is a basic solution.  rank may be NULL.
+ *   The equations are taken in the order given (dep_tol: 1e-10).
+ * Operations: about n (kl + border) (ku + border), work memory about n (ku + border).  The matrix is not changed and no factors
+ * are kept: another right-hand side needs the whole work again.
+ * ABSP_INCOMPATIBLE: the equations contradict each other; x is set to NaN.
+ * ABSP_NOT_CONVERGED: rounding errors were too large, x does not satisfy all the equations. */
+ABSP_API int absp_dbanded_solve(absp_int m, absp_int n, absp_int kl, absp_int ku, absp_int border_rows, absp_int border_cols,
+                                const double *ab, absp_int ldab, const double *last_cols, absp_int ldc,
+                                const double *last_rows, absp_int ldr, const double *b,
+                                double dep_tol, double res_tol, double *x, absp_int *rank);
+
+/* Writes row i (from 0) of A into a, which has n elements: a[j] = a_ij.  Before the call the elements of the band and of the
+ * border are 0, and only they are used: what is written elsewhere is ignored.  To stop, return a value other than 0. */
+typedef int (*absp_drow)(absp_int i, double *a, void *data);
+
+/* The same, with the rows of A supplied one at a time by a function and never stored, except the full ones.  Since 2.3.0.
+ *   Meant for a matrix full below the diagonal with few diagonals above it (kl = m): n^2/2 elements, but a work memory of only
+ *   about 2 n (ku + 1) numbers.  Any LU factorisation must store the n^2/2.
+ *   row    is called once for each row: first for the full ones, then for the others, both in increasing order.
+ *   data   is passed to row as it is.
+ *   Since each row is seen only once, the solution is NOT checked in all the equations at the end.
+ * ABSP_INCOMPATIBLE: as above.  ABSP_NOT_CONVERGED: NaN or infinity in a row, or overflow; x is set to NaN.
+ * ABSP_STOPPED: row returned a value other than 0; nothing is written. */
+ABSP_API int absp_dbanded_rows(absp_int m, absp_int n, absp_int kl, absp_int ku, absp_int border_rows, absp_int border_cols,
+                               absp_drow row, void *data, const double *b,
+                               double dep_tol, double res_tol, double *x, absp_int *rank);
+
+/* Least squares and minimum norm for a sparse matrix, m x n, of any shape and rank, whose rows have their non-zeros CLOSE
+ * TOGETHER (band matrices, splines, differences).  By orthogonal transformations, without iterations.  Since 2.3.0.
+ *   With w the distance between the first and the last non-zero of a row: about (m + n) w^2 operations, n w numbers of memory
+ *   (for minimum norm: the same with the columns).  The rows can be in any order for least squares, the columns for minimum norm.
+ *   Any pattern is accepted, but if the non-zeros are far apart the cost is that of a dense matrix.
+ *   dep_tol      < 0 means 1e-11.
+ *   residual     (may be NULL) receives ||A x - b||;  rank may be NULL.
+ *
+ * absp_dsparse_lstsq:   min ||A x - b||.  Of all the solutions, x is the one of minimum norm.
+ * absp_dsparse_minnorm: min ||x|| subject to A x = b.  res_tol as in absp_dsolve.
+ *   ABSP_INCOMPATIBLE: no x satisfies all the equations; x is set to NaN.
+ * Both: ABSP_NOT_CONVERGED: a number became too large; x is set to NaN. */
+ABSP_API int absp_dsparse_lstsq(absp_int m, absp_int n,
+                                const absp_int *row_ptr, const absp_int *col, const double *val,
+                                const double *b, double dep_tol,
+                                double *x, double *residual, absp_int *rank);
+ABSP_API int absp_dsparse_minnorm(absp_int m, absp_int n,
+                                  const absp_int *row_ptr, const absp_int *col, const double *val,
+                                  const double *b, double dep_tol, double res_tol,
+                                  double *x, double *residual, absp_int *rank);
+
 /* The iterative methods.  Those called ABS are the same methods written as members of the ABS class: equal in
  * exact arithmetic, they lose less accuracy on ill-conditioned problems, because every new direction is
  * corrected against all the previous ones; for this they store 2 vectors per iteration (ABS_CRAIG 4).
