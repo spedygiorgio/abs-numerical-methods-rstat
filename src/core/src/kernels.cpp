@@ -793,6 +793,39 @@ Refined least_squares_refined(Int m, Int n, Int nrhs, const double* A, Int lda, 
     };
     std::vector<absla::detail::TwofoldSum> s(static_cast<std::size_t>(p));
     const absla::RefinedOptions opt;
+
+    // Columns of very different sizes: see "Least squares with columns of very different sizes" in iterative_refinement.hpp.
+    // xl, rl are the second parts of x, r; `error` bounds the error of dx.
+    const bool careful = tall && absla::detail::hidden_unknowns(scale);
+    std::vector<absla::detail::MeasuredSum> sc(careful ? static_cast<std::size_t>(p) : 0);
+    absla::Vector xl, rl, ef, eg;
+    const absla::detail::HiddenError error = [&] {
+        absla::Vector W(careful ? count(p, q) : 0);        // the rows of R^{-1} Q^T, by back substitution
+        for (Int t = careful ? q : 0; t-- > 0;) {
+            double* w = W.data() + F.columns[t] * p;
+            std::copy_n(F.Q.data() + t * p, p, w);
+            for (Int k = t + 1; k < q; ++k) {
+                const double* later = W.data() + F.columns[k] * p;
+                const double c = column(k)[t];
+                for (Int i = 0; i < p; ++i) w[i] -= c * later[i];
+            }
+            for (Int i = 0; i < p; ++i) w[i] /= column(t)[t];
+        }
+        return absla::detail::HiddenError(careful ? q : 0, p, std::move(W), (q + 10) * std::numeric_limits<double>::epsilon());
+    }();
+    const auto careful_residuals = [&] {                   // f, g and the bounds ef, eg of their errors
+        for (Int i = 0; i < p; ++i) sc[i] = {}, sc[i].add(b[i]), sc[i].add(-r[i]), sc[i].add(-rl[i]);
+        for (Int j = 0; j < q; ++j) {
+            absla::detail::MeasuredSum t;
+            const double* a = M.data() + j * p;
+            for (Int i = 0; i < p; ++i) {
+                sc[i].add_product(-a[i], x[j]), sc[i].add_product(-a[i], xl[j]);
+                t.add_product(-a[i], r[i]), t.add_product(-a[i], rl[i]);
+            }
+            g[j] = t.result(), eg[j] = t.bound();
+        }
+        for (Int i = 0; i < p; ++i) f[i] = sc[i].result(), ef[i] = sc[i].bound();
+    };
     for (Int k = 0; k < nrhs; ++k) {
         const double* bk = B + k * ldb;
         const double unit = tall ? absla::detail::scale_to_one(norm(bk, m)) : 1.0;
@@ -800,9 +833,15 @@ Refined least_squares_refined(Int m, Int n, Int nrhs, const double* A, Int lda, 
         else for (Int j = 0; j < q; ++j) c[j] = bk[j] * scale[j];
         solve(b, c);
         x = dx, r = dr;
+        if (careful) xl.assign(q, 0.0), rl.assign(p, 0.0), ef.assign(p, 0.0), eg.assign(q, 0.0);
         absla::Vector changes;
         std::size_t iterations = 0;
         out.converged[k] = absla::detail::refine_loop(opt, changes, iterations, [&] {
+            if (careful) {
+                careful_residuals();
+                solve(f, g);
+                return absla::detail::relative_change(dx, x, scale, error(f, ef, g, eg));
+            }
             for (Int i = 0; i < p; ++i) s[i] = {}, s[i].add(b[i]), s[i].add(-r[i]);
             for (Int j = 0; j < q; ++j) {
                 absla::detail::TwofoldSum t;
@@ -815,6 +854,11 @@ Refined least_squares_refined(Int m, Int n, Int nrhs, const double* A, Int lda, 
             solve(f, g);
             return tall ? absla::detail::relative_change(dx, x, scale) : absla::detail::relative_change(dr, r);
         }, [&] {
+            if (careful) {
+                for (Int j = 0; j < q; ++j) absla::detail::TwoParts::add(x[j], xl[j], dx[j]);
+                for (Int i = 0; i < p; ++i) absla::detail::TwoParts::add(r[i], rl[i], dr[i]);
+                return;
+            }
             for (Int j = 0; j < q; ++j) x[j] += dx[j];
             for (Int i = 0; i < p; ++i) r[i] += dr[i];
         });

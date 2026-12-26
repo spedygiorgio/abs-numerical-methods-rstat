@@ -20,6 +20,14 @@
 //   the step is computed again.  If z = 0 and no multiplier blocks, the constraints are incompatible.
 //   Every step updates the Abaffian by one row, O(n^2) operations.  No feasible point is needed.
 //
+// MANY PROGRAMS IN SEQUENCE                            class QpSequence
+//   When G and A stay the same and only g and b change (control, parametric studies), the constraints active at one
+//   solution are a good guess for the next.  J and R of those rows depend neither on g nor on b, so they are still
+//   valid, and the point and the multipliers for the new data are explicit:
+//      x = S^T b - H g,       lambda = R^{-1} (R^{-T} b + P^T g)
+//   While an inequality has a negative multiplier it is REMOVED, O(n^2) operations.  When none is left, x is the
+//   solution of the program restricted to the rows held, which is all that the dual method needs to go on from there.
+//
 // A FEASIBLE POINT                                     find_feasible_point()
 //   With G = I and g = -x0 the same method gives the point of the feasible set nearest to x0, or
 //   proves that the set is empty: this is Zhang's use (1995) of the Huang algorithm.
@@ -99,8 +107,16 @@ inline double max_abs(const Vector& v) {
 // terms of that size, also when it ends near zero.
 constexpr double kPathRounding = 64 * std::numeric_limits<double>::epsilon();
 
-// The dual method.  `xia` must hold no row; on return it holds the rows of result.active.
-inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRows& c, const QpOptions& opt) {
+// The rows held by a XiaAbaffian between two calls of dual_active_set, in its order.  A row can be held reversed.
+struct SignedRows {
+    std::vector<std::size_t> rows;
+    Vector sign;                            // one per row of the constraints, 1 or -1
+};
+
+// The dual method.  `xia` must hold the rows of `start`, none if it is null; on return it holds the rows of
+// result.active, and `start` is updated.
+inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRows& c, const QpOptions& opt,
+                                SignedRows* start = nullptr) {
     const std::size_t n = xia.size(), m = c.A.rows;
     const std::size_t limit = opt.max_iter ? opt.max_iter : 50 + 20 * (m + n);
     const double inf = std::numeric_limits<double>::infinity();
@@ -109,24 +125,29 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
     std::vector<std::size_t>& held = out.active;
     Vector u, sign(m, 1.0);                 // multipliers of the rows held; -1 for reversed equations
     std::vector<char> in(m, 0);
-
-    out.x = xia.apply(g);                   // unconstrained minimum  -G^{-1} g
-    for (double& v : out.x) v = -v;
+    if (start && !start->rows.empty()) {
+        held = start->rows;
+        sign = start->sign;
+        for (std::size_t i : held) in[i] = 1;
+    }
     Vector& x = out.x;
-    double reach = max_abs(x);              // largest |x_j| met so far
+    double reach = 0;                       // largest |x_j| met so far
     // Every term is proportional to the data: multiplying b and g by a number does not change the answer.  A
     // constant here (it was 1) would accept any violation when the data are very small.
-    auto accepted = [&](std::size_t i) {
-        return opt.tol * (std::fabs(c.b[i]) + max_abs(x)) + kPathRounding * reach;
+    // `size` is max |x_j|: the caller computes it once for many rows.
+    auto accepted = [&](std::size_t i, double size) {
+        return opt.tol * (std::fabs(c.b[i]) + size) + kPathRounding * reach;
     };
 
     // x once more from the explicit formula  x = S^T b - H g, without the errors of the path, which are relative
-    // to `reach`.  Then one correction S^T (b - A x) puts it back on the rows held.
-    auto explicit_point = [&](Vector& y) {
+    // to `reach`.  Then one correction S^T (b - A x) puts it back on the rows held.  `Jg` is J^T g for these rows.
+    auto explicit_point = [&](Vector& y, const Vector& Jg) {
         Vector bw(held.size());
         for (std::size_t j = 0; j < held.size(); ++j) bw[j] = sign[held[j]] * c.b[held[j]];
         y = xia.particular_solution(bw);
-        const Vector Hg = xia.apply(g);
+        Vector free = Jg;
+        std::fill(free.begin(), free.begin() + static_cast<std::ptrdiff_t>(held.size()), 0.0);
+        const Vector Hg = xia.apply_J(free);
         const double size = std::max(max_abs(y), max_abs(Hg));
         for (std::size_t j = 0; j < n; ++j) y[j] -= Hg[j];
         for (std::size_t j = 0; j < held.size(); ++j) bw[j] = -sign[held[j]] * c.slack(held[j], y);
@@ -134,19 +155,51 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
         for (std::size_t j = 0; j < n; ++j) y[j] += correction[j];
         return size;                        // the size of the terms summed
     };
+    bool fresh_point = false;               // x comes from the explicit formula, and no step was made since
+    if (held.empty()) {
+        x = xia.apply(g);                   // unconstrained minimum  -G^{-1} g
+        for (double& v : x) v = -v;
+        reach = max_abs(x);
+    } else {
+        // Multipliers of the rows held for the new g and b; the inequalities that no longer push are removed.
+        Vector Jg;
+        for (;;) {
+            Vector bw(held.size());
+            for (std::size_t j = 0; j < held.size(); ++j) bw[j] = sign[held[j]] * c.b[held[j]];
+            const Vector y = xia.solve_RT(bw);
+            Jg = xia.apply_JT(g.data());
+            Vector d(Jg.begin(), Jg.begin() + static_cast<std::ptrdiff_t>(held.size()));
+            for (std::size_t j = 0; j < held.size(); ++j) d[j] += y[j];
+            u = xia.solve_R(d.data());
+            std::size_t drop = held.size();
+            double least = 0;
+            for (std::size_t j = 0; j < held.size(); ++j)
+                if (held[j] >= c.equalities && u[j] < least) least = u[j], drop = j;
+            if (drop == held.size()) break;
+            in[held[drop]] = 0;
+            xia.remove_row(drop);
+            held.erase(held.begin() + static_cast<std::ptrdiff_t>(drop));
+            ++out.iterations;
+            ++out.removals;
+        }
+        const double size = explicit_point(x, Jg);
+        reach = std::max(size, max_abs(x));
+        fresh_point = true;
+    }
     // The path may pass far from the solution, above all when G is ill conditioned.  Then its rounding errors are
     // large for the point reached, and a constraint satisfied exactly would look violated, or the opposite.
     auto forget_path = [&] {
         if (!(reach > 100 * max_abs(x))) return;
         Vector y;
-        const double size = explicit_point(y);
+        const double size = explicit_point(y, xia.apply_JT(g.data()));
         if (std::isfinite(size) && size < reach) x = y, reach = std::max(size, max_abs(x));
     };
 
     // Bring constraint p in.  Returns false if the problem has no feasible point.
     auto bring_in = [&](std::size_t p) {
+        fresh_point = false;
         double up = 0;                      // the multiplier of p, growing from zero
-        if (p < c.equalities && c.slack(p, x) > 0) sign[p] = -1.0;
+        sign[p] = p < c.equalities && c.slack(p, x) > 0 ? -1.0 : 1.0;
         Vector a(c.A.row(p), c.A.row(p) + n);
         for (double& v : a) v *= sign[p];
         while (out.iterations < limit) {
@@ -156,7 +209,7 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
             const double part = norm(d.data() + k, n - k);
             const bool dependent = k == n || !(part > opt.dep_tol * norm(d));
             const double s = sign[p] * c.slack(p, x);        // <= 0: how much is missing
-            if (dependent && p < c.equalities && std::fabs(s) <= accepted(p)) return true;   // redundant
+            if (dependent && p < c.equalities && std::fabs(s) <= accepted(p, max_abs(x))) return true;   // redundant
             const Vector r = xia.solve_R(d.data());          // r = S a
             // t1: the first multiplier (of an inequality) that would become negative.
             double t1 = inf, rmax = 1;
@@ -193,19 +246,22 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
     };
 
     bool feasible = true;
-    for (std::size_t i = 0; i < c.equalities && feasible; ++i) feasible = bring_in(i), forget_path();
+    for (std::size_t i = 0; i < c.equalities && feasible; ++i)
+        if (!in[i]) feasible = bring_in(i), forget_path();
     while (feasible && out.iterations < limit) {
         std::size_t worst = m;
         double most = 0;
         const Vector slack = c.slacks(x);
+        const double size = max_abs(x);
         for (std::size_t i = c.equalities; i < m; ++i) {
             const double v = in[i] ? 0.0 : -slack[i];
-            if (v > most && v > accepted(i)) most = v, worst = i;
+            if (v > most && v > accepted(i, size)) most = v, worst = i;
         }
         if (worst == m) break;                               // nothing violated: optimal
         feasible = bring_in(worst);
         forget_path();
     }
+    if (start) start->rows = held, start->sign = sign;
     if (!feasible) {
         out.status = QpResult::Status::Infeasible;
         return out;
@@ -214,9 +270,14 @@ inline QpResult dual_active_set(XiaAbaffian& xia, const Vector& g, const UnitRow
 
     // The final x from the explicit formula too.  It is kept only if it satisfies the constraints as well.
     Vector fresh;
-    explicit_point(fresh);
-    bool good = true;
-    for (std::size_t i = 0; i < m && good; ++i) good = c.violation(i, fresh) <= accepted(i);
+    bool good = !fresh_point;               // false: there is nothing to improve
+    if (good) explicit_point(fresh, xia.apply_JT(g.data()));
+    if (good) {
+        const Vector slack = c.slacks(fresh);
+        const double size = max_abs(x);     // the same for all the rows
+        for (std::size_t i = 0; i < m && good; ++i)
+            good = (i < c.equalities ? std::fabs(slack[i]) : -slack[i]) <= accepted(i, size);
+    }
     if (good) x = fresh;
     for (std::size_t j = 0; j < held.size(); ++j) {
         const std::size_t i = held[j];                       // rounding can leave -1e-16 instead of zero
@@ -239,6 +300,69 @@ inline QpResult solve_qp(const Matrix& G, const Vector& g, const LinearConstrain
         return bad;
     }
 }
+
+// Programs with the same G and the same rows of A, solved one after the other with different g and b.  Each one starts
+// from the constraints active at the solution before.  The answers are those of solve_qp, up to rounding.
+//
+//      QpSequence q(G, constraints);              // the matrix and the rows; constraints.b is the first b
+//      QpResult r = q.solve(g);                   // with the b in use
+//      r = q.solve(g2, b2);                       // new g and new right-hand sides
+//
+// result.iterations counts the removals made at the start too.  The object is not for use by two threads at once.
+class QpSequence {
+public:
+    // Throws std::domain_error if G is not positive definite.
+    QpSequence(const Matrix& G, const LinearConstraints& constraints, const QpOptions& opt = {})
+        : rows_(constraints, G.rows), opt_(opt), clean_(G), xia_(clean_) {}
+
+    std::size_t size() const { return clean_.size(); }
+    std::size_t rows() const { return rows_.b.size(); }
+    // The rows from which the next program starts.
+    const std::vector<std::size_t>& active() const { return held_.rows; }
+    // Forget them: the next program is solved from scratch, with the factorisation of G kept.
+    void restart() {
+        xia_ = clean_;
+        held_.rows.clear();
+        changes_ = 0;
+    }
+
+    QpResult solve(const Vector& g, const Vector& b) {
+        if (b.size() != rows()) throw std::invalid_argument("absla::QpSequence: size of b != number of constraints");
+        for (std::size_t i = 0; i < b.size(); ++i) rows_.b[i] = b[i] / rows_.length[i];
+        return solve(g);
+    }
+    QpResult solve(const Vector& g) {
+        if (g.size() != size()) throw std::invalid_argument("absla::QpSequence: size of g != size of G");
+        // Every row added or removed leaves a rounding error in J and R (about 1e-14 in all after 10,000 changes, n = 20):
+        // now and then they are made again.  An exception in the last call (no memory) can have left them half changed.
+        if (interrupted_ || changes_ > kChanges) restart();
+        interrupted_ = true;
+        const bool warm = !held_.rows.empty();
+        QpResult r = detail::dual_active_set(xia_, g, rows_, opt_, &held_);
+        changes_ += r.iterations;
+        if (warm && !(r.ok() && std::isfinite(detail::max_abs(r.x)))) {
+            // "No solution" and failures are believed only without the past.
+            const std::size_t before = r.iterations;
+            restart();
+            r = detail::dual_active_set(xia_, g, rows_, opt_, &held_);
+            changes_ = r.iterations;
+            r.iterations += before;
+        }
+        // After a failure the rows held say nothing about the next program.
+        if (!(r.ok() && std::isfinite(detail::max_abs(r.x)))) restart();
+        interrupted_ = false;
+        return r;
+    }
+
+private:
+    static constexpr std::size_t kChanges = 10000;
+    detail::UnitRows rows_;
+    QpOptions opt_;
+    XiaAbaffian clean_, xia_;               // without rows, and with the rows of held_
+    detail::SignedRows held_;
+    std::size_t changes_ = 0;               // since the last restart
+    bool interrupted_ = false;
+};
 
 // Equality constraints only, by the explicit formulas of the chapter.  Redundant rows are skipped.
 inline QpResult solve_equality_qp(const Matrix& G, const Vector& g, const Matrix& A, const Vector& b,

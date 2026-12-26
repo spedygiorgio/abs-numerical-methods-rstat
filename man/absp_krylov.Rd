@@ -73,7 +73,7 @@ same points; with rounding they often need fewer iterations on ill-conditioned p
 is corrected against all the previous ones. \code{"cg"} with \code{reorthogonalize = TRUE} has a similar effect at a
 lower cost.
 
-\code{"fridman"} (Fridman's method, in the stable form of Freund) is meant for symmetric matrices with eigenvalues of both
+\code{"fridman"} (Fridman's method, computed in the same way as SYMMLQ) is meant for symmetric matrices with eigenvalues of both
 signs. It reduces the error at every step; the residual may grow for a while. \code{"bicg"} (biconjugate gradients) can
 stop on a division by zero: then try \code{"gmres"} or \code{"lsqr"}.
 }

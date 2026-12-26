@@ -127,6 +127,91 @@ struct TwofoldSum {
     double result() const { return value + error; }
 };
 
+// ---------------------------------------------------------------------------------------------
+// Least squares with columns of very different sizes.  In the scaled problem an unknown can be 1e-35 when the others are 1.
+// Two things then go wrong, and both leave a wrong unknown with corrections that tend to zero, that is a false success:
+//   - the large unknowns are rounded to 1e-16, and what is missing leaves a residual that no correction can remove.  Q is
+//     orthogonal only up to rounding, so a small part of that residual reaches the small unknown.  Remedy: the unknowns are
+//     stored in two parts (TwoParts), as in Demmel, Hida, Riedy, Li 2009, "Extra-precise iterative refinement for
+//     overdetermined least squares problems";
+//   - the residual itself has an error, that the correction cannot see.  Remedy: it is computed with one more level, which
+//     brings that error from 1e-32 to 1e-48 of its terms, and what remains is measured (MeasuredSum), carried to each
+//     unknown (HiddenError) and counted as part of the correction.  If it is too large the iteration does not converge.
+// All this is used only if hidden_unknowns() is true: ordinary problems do not pay for it.
+// ---------------------------------------------------------------------------------------------
+inline bool hidden_unknowns(const Vector& units) {
+    if (units.empty()) return false;
+    const auto ends = std::minmax_element(units.begin(), units.end());
+    return *ends.first < 1e-10 * *ends.second;            // closer than this, the errors above are far below 1e-16
+}
+
+// The number  high + low,  with |low| at most half a unit in the last place of high.
+struct TwoParts {
+    static void add(double& high, double& low, double d) {
+        d += low;
+        const double s = high + d, u = s - high;
+        low = (high - (s - u)) + (d - u);
+        high = s;
+    }
+};
+
+// A TwofoldSum with one more level (about three times the working precision), that also bounds its own error.  The only
+// operations that are not exact are the sums into `rest`: the bound is zero if the first two levels hold everything, for
+// example with integers.
+struct MeasuredSum {
+    double value = 0, error = 0, rest = 0;                // rest: the rounding errors of the sums into `error`
+    double size = 0;                                      // sum of the partial results of `rest`
+    void add(double t) { add_error(exact_add(value, t)); }
+    void add_product(double a, double b) {
+        const double p = a * b;
+        add_error(std::fma(a, b, -p));
+        add(p);
+    }
+    double result() const {                               // the levels can overlap: they are summed without losing digits
+        double v = value;
+        const double low = exact_add(v, error);
+        return v + (low + rest);
+    }
+    double bound() const { return std::numeric_limits<double>::epsilon() * size; }
+private:
+    static double exact_add(double& sum, double t) {      // adds t and returns the rounding error
+        const double s = sum + t, u = s - sum, e = (sum - (s - u)) + (t - u);
+        sum = s;
+        return e;
+    }
+    void add_error(double e) {
+        rest += exact_add(error, e);
+        size += std::fabs(rest);
+    }
+};
+
+// How large the error of each correction dx can be.  With M = Q R:
+//   dx = W f - R^{-1} R^{-T} g ,   W = R^{-1} Q^T ,
+// so the errors ef, eg of the two residuals give at most |W| ef + w (w . eg), with w_j = ||row j of R^{-1}|| = ||row j of W||,
+// and the rounding errors of the solution itself, `unit` relative to its vectors, give at most  unit w_j (||f|| + w . |g|).
+class HiddenError {
+public:
+    // W by rows, n x m
+    HiddenError(std::size_t n, std::size_t m, Vector W, double unit) : m_(m), unit_(unit), W_(std::move(W)), w_(n) {
+        for (std::size_t j = 0; j < n; ++j) w_[j] = norm(W_.data() + j * m_, m_);
+    }
+    Vector operator()(const Vector& f, const Vector& ef, const Vector& g, const Vector& eg) const {
+        double from_g = 0, solving = norm(f);
+        for (std::size_t j = 0; j < g.size(); ++j) from_g += w_[j] * eg[j], solving += w_[j] * std::fabs(g[j]);
+        Vector e(w_.size());
+        for (std::size_t j = 0; j < e.size(); ++j) {
+            double t = 0;
+            for (std::size_t i = 0; i < m_; ++i) t += std::fabs(W_[i + j * m_]) * ef[i];
+            e[j] = t + w_[j] * (from_g + unit_ * solving);
+        }
+        return e;
+    }
+private:
+    std::size_t m_;
+    double unit_;
+    Vector W_, w_;
+};
+
 // The rows of M (tall or not) as the columns of an implicit QR in the arithmetic Real, Gram-Schmidt form:
 // v_t = (M^T e_t) made orthogonal to the previous ones (twice), and the same operations on e_t give p_t.
 // The rows are taken in the order given, and the factorisation stops at the first dependent one.
@@ -179,6 +264,19 @@ public:
         }
         for (std::size_t j = 0; j < q_; ++j) dx[j] = size * x[j];
         for (std::size_t j = 0; j < p_; ++j) dr[j] = size * rf[j];
+    }
+
+    // The matrix  R^{-1} Q^T  of HiddenError, by rows: the sum over t of  p_t v_t^T / delta_t.
+    Vector pseudoinverse() const {
+        Vector W(q_ * p_, 0.0);
+        for (std::size_t t = 0; t < q_; ++t) {
+            const Real *v = V_.data() + t * p_, *p = direction(t);
+            for (std::size_t j = 0; j <= t; ++j) {
+                const double c = static_cast<double>(p[j]) / static_cast<double>(delta_[t]);
+                for (std::size_t i = 0; i < p_; ++i) W[i + j * p_] += c * static_cast<double>(v[i]);
+            }
+        }
+        return W;
     }
 
 private:
@@ -287,7 +385,7 @@ struct RelativeChange {
     double given_size = 0;            // the numerator of `given`, apart from a constant factor
     double largest() const { return std::max(scaled, given); }
 };
-inline RelativeChange relative_change(const Vector& d, const Vector& x, const Vector& units = {}) {
+inline RelativeChange relative_change(const Vector& d, const Vector& x, const Vector& units = {}, const Vector& hidden = {}) {
     const auto ratio = [](double nd, double nx) { return nd == 0.0 ? 0.0 : nd / nx; };
     RelativeChange out;
     out.given_size = norm(d);
@@ -297,7 +395,7 @@ inline RelativeChange relative_change(const Vector& d, const Vector& x, const Ve
         Vector du(d.size()), xu(x.size());
         for (std::size_t j = 0; j < d.size(); ++j) {
             const double u = units[j] / largest;
-            du[j] = d[j] * u;
+            du[j] = (hidden.empty() ? d[j] : std::fabs(d[j]) + hidden[j]) * u;
             xu[j] = x[j] * u;
         }
         out.given_size = norm(du);
@@ -516,23 +614,47 @@ RefinedResult least_squares_refined_with(const Matrix& B, const Vector& rhs, boo
     Vector x, r, f(m), g(n), dx, dr;
     qr.augmented(b, c, x, r);
     Vector& wanted = tall ? x : r;
-    out.converged = refine_loop(opt, out.corrections, out.iterations, [&] {
-        std::vector<TwofoldSum> s(m);                      // f = b - r - M x,   g = c - M^T r
-        for (std::size_t i = 0; i < m; ++i) s[i].add(b[i]), s[i].add(-r[i]);
+    // Columns of very different sizes: see the comment before hidden_unknowns.  xl, rl are the second parts of x, r.
+    const bool careful = tall && hidden_unknowns(units);
+    Vector xl(n, 0.0), rl(m, 0.0), ef(m), eg(n);
+    const HiddenError error(careful ? n : 0, m, careful ? qr.pseudoinverse() : Vector(),
+                            static_cast<double>(n + 10) * static_cast<double>(std::numeric_limits<Real>::epsilon()));
+    const auto residuals = [&](auto sum) {                 // f = b - r - M x,   g = c - M^T r,   in the arithmetic of `sum`
+        using Sum = decltype(sum);
+        constexpr bool measured = std::is_same<Sum, MeasuredSum>::value;
+        std::vector<Sum> s(m);
+        for (std::size_t i = 0; i < m; ++i) {
+            s[i].add(b[i]), s[i].add(-r[i]);
+            if constexpr (measured) s[i].add(-rl[i]);
+        }
         for (std::size_t j = 0; j < n; ++j) {
-            TwofoldSum t;
+            Sum t;
             t.add(c[j]);
             const double* a = B.row(j);                    // column j of M
             for (std::size_t i = 0; i < m; ++i) {
                 s[i].add_product(-a[i], x[j]);
                 t.add_product(-a[i], r[i]);
+                if constexpr (measured) s[i].add_product(-a[i], xl[j]), t.add_product(-a[i], rl[i]);
             }
             g[j] = t.result();
+            if constexpr (measured) eg[j] = t.bound();
         }
-        for (std::size_t i = 0; i < m; ++i) f[i] = s[i].result();
+        for (std::size_t i = 0; i < m; ++i) {
+            f[i] = s[i].result();
+            if constexpr (measured) ef[i] = s[i].bound();
+        }
+    };
+    out.converged = refine_loop(opt, out.corrections, out.iterations, [&] {
+        if (careful) residuals(MeasuredSum()); else residuals(TwofoldSum());
         qr.augmented(f, g, dx, dr);
+        if (careful) return relative_change(dx, x, units, error(f, ef, g, eg));
         return tall ? relative_change(dx, x, units) : relative_change(dr, r);
     }, [&] {
+        if (careful) {
+            for (std::size_t j = 0; j < n; ++j) TwoParts::add(x[j], xl[j], dx[j]);
+            for (std::size_t i = 0; i < m; ++i) TwoParts::add(r[i], rl[i], dr[i]);
+            return;
+        }
         for (std::size_t j = 0; j < n; ++j) x[j] += dx[j];
         for (std::size_t i = 0; i < m; ++i) r[i] += dr[i];
     });

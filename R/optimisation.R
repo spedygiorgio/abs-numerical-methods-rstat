@@ -42,7 +42,8 @@ absp_kkt <- function(G, g, C = NULL, c = NULL, dep_tol = NULL, res_tol = NULL) {
 #'
 #' The method is the dual active-set one of Goldfarb and Idnani, whose steps are updates of Xia's form of the ABS
 #' matrix. No feasible point is needed to start. With `G` the identity and `g = x0` the result is the point of
-#' the feasible set nearest to `x0`.
+#' the feasible set nearest to `x0`. For many programs that differ only in `g`, `b` and `d`, [absp_qp_sequence()] is
+#' faster.
 #'
 #' @param G Symmetric positive definite matrix, `n` x `n`.
 #' @param g Vector of `n` elements.
@@ -81,6 +82,76 @@ absp_qp <- function(G, g, A = NULL, b = NULL, C = NULL, d = NULL, tol = 1e-10, d
   result <- list(x = with_names(answer$x, unknowns), y = answer$y, z = answer$z, iterations = answer$iterations)
   check_status(answer, if (answer$status == 3L) result) # x means something only if the limit was reached
   result
+}
+
+#' Quadratic programs in sequence
+#'
+#' Quadratic programs with the same matrices `G`, `A` and `C`, while the vectors `g`, `b` and `d` change: minimise
+#' `1/2 x'G x - g'x` subject to `A x = b` and `C x <= d`. Each program starts from the constraints active at the
+#' solution before, which saves most of the work when the programs are similar, as in predictive control and in
+#' parametric studies. The answers are those of [absp_qp()], up to rounding.
+#'
+#' @inheritParams absp_qp
+#' @param A Matrix of the equations, with `n` columns, or `NULL` if there are none.
+#' @param C Matrix of the inequalities `C x <= d`, in the same form.
+#' @param max_iter Largest number of steps for one program, as in [absp_qp()].
+#' @return An object `q` of class `absp_qp_sequence`.
+#'   \item{`q$solve(g, b, d)`}{solves the program with these vectors. `b` and `d` are required if there are equations
+#'     and inequalities respectively. Value and errors are those of [absp_qp()]; `iterations` counts also the
+#'     constraints of the program before that are no longer active. After an error the sequence can still be used.}
+#'   \item{`q$n`, `q$m`, `q$k`}{number of unknowns, equations and inequalities}
+#'
+#'   The object is changed in place, like that of [absp_stream()]. It cannot be saved with [saveRDS()] nor sent to
+#'   another process.
+#' @section Errors:
+#' `absp_not_positive_definite`: `G` is not positive definite. See [absp_errors].
+#' @examples
+#' # The points of the half-plane x + y <= 1 nearest to (2, 1) and to (2, 2)
+#' q <- absp_qp_sequence(diag(2), C = rbind(c(1, 1)))
+#' q$solve(c(2, 1), d = 1)$x
+#' q$solve(c(2, 2), d = 1)$x
+#' @export
+absp_qp_sequence <- function(G, A = NULL, C = NULL, tol = 1e-10, dep_tol = NULL, max_iter = NULL) {
+  unknowns <- colnames(G)
+  G <- as_symmetric(G, "G")
+  n <- nrow(G)
+  A <- if (is.null(A)) matrix(0, 0, n) else as_real_matrix(A, "A", columns = n)
+  C <- if (is.null(C)) matrix(0, 0, n) else as_real_matrix(C, "C", columns = n)
+  created <- .Call(
+    bind_qp_create, G, A, C, as_positive(tol), as_tolerance(dep_tol, "dep_tol"), as_limit(max_iter)
+  )
+  check_status(created)
+  pointer <- created$pointer # R releases the memory when the sequence is no longer used
+  m <- nrow(A)
+  k <- nrow(C)
+
+  # Right-hand side of the constraints; it may be left out if there are none.
+  side <- function(v, name, size, rows_of) {
+    if (is.null(v) && size > 0L) wrong("%s is required, because the sequence has a matrix %s", name, rows_of)
+    as_real_vector(if (is.null(v)) numeric() else v, name, size)
+  }
+
+  # The object is an environment that contains the function, as in absp_stream().
+  sequence <- new.env(parent = emptyenv())
+  sequence$n <- n
+  sequence$m <- m
+  sequence$k <- k
+  sequence$solve <- function(g, b = NULL, d = NULL) {
+    answer <- .Call(
+      bind_qp_next, pointer, as_real_vector(g, "g", n), side(b, "b", m, "A"), side(d, "d", k, "C")
+    )
+    result <- list(x = with_names(answer$x, unknowns), y = answer$y, z = answer$z, iterations = answer$iterations)
+    check_status(answer, if (answer$status == 3L) result) # x means something only if the limit was reached
+    result
+  }
+  lockEnvironment(sequence, bindings = TRUE)
+  structure(sequence, class = "absp_qp_sequence")
+}
+
+#' @export
+print.absp_qp_sequence <- function(x, ...) {
+  cat(sprintf("<absp_qp_sequence, %d unknowns, %d equations, %d inequalities>\n", x$n, x$m, x$k))
+  invisible(x)
 }
 
 #' A point that satisfies equations and inequalities, or a proof that none exists

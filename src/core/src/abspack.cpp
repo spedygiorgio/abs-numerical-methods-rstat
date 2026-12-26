@@ -474,6 +474,32 @@ int absp_dlp(absp_int m, absp_int n, const double* A, absp_int lda, const double
     });
 }
 
+namespace {
+
+// The answer of the C++ solver in the form of absp_dqp, and the status.
+int report_qp(const absla::QpResult& r, Int n, Int m, Int k, double* x, double* y, double* z, absp_int* iterations) {
+    using Status = absla::QpResult::Status;
+    const bool usable = r.status == Status::Optimal || r.status == Status::IterationLimit;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (Int j = 0; j < n; ++j) x[j] = usable ? r.x[j] : nan;
+    if (y)
+        for (Int i = 0; i < m; ++i) y[i] = usable ? 0.0 - r.lambda[i] : nan;   // 0 - 0 is +0, -0 is not
+    if (z)
+        for (Int i = 0; i < k; ++i) z[i] = usable ? r.lambda[m + i] : nan;
+    if (iterations) *iterations = Int(r.iterations);
+    switch (r.status) {
+        case Status::Infeasible: return int(ABSP_INCOMPATIBLE);
+        case Status::NotPositiveDefinite: return int(ABSP_NOT_POSITIVE_DEFINITE);
+        case Status::IterationLimit: return int(ABSP_NOT_CONVERGED);
+        default: break;
+    }
+    // Data near the limits of double precision can overflow on the way: comparisons with NaN are
+    // false, and the solver would take that for "no constraint is violated".
+    return all_finite(r.x) && all_finite(r.lambda) ? int(ABSP_OK) : int(ABSP_NOT_CONVERGED);
+}
+
+}  // namespace
+
 // The C++ solver has the problem in the form  1/2 x'G x + h'x,  a_i'x = b_i (first rows), a_i'x >= b_i.
 // So h = -g, and the rows C x <= d enter as -C x >= -d.  Its multipliers satisfy G x + h = (rows)' lambda,
 // that is  G x + A'(-lambda_A) + C' lambda_C = g:  only the sign of those of the equations changes.
@@ -498,26 +524,68 @@ int absp_dqp(absp_int n, absp_int m, absp_int k, const double* G, absp_int ldg, 
         if (max_iter > 0) opt.max_iter = static_cast<std::size_t>(max_iter);
         const absla::QpResult r = absla::solve_qp(to_rows(n, n, G, ldg), h, rows, opt);
 
-        using Status = absla::QpResult::Status;
-        const bool usable = r.status == Status::Optimal || r.status == Status::IterationLimit;
-        const double nan = std::numeric_limits<double>::quiet_NaN();
-        for (Int j = 0; j < n; ++j) x[j] = usable ? r.x[j] : nan;
-        if (y)
-            for (Int i = 0; i < m; ++i) y[i] = usable ? 0.0 - r.lambda[i] : nan;   // 0 - 0 is +0, -0 is not
-        if (z)
-            for (Int i = 0; i < k; ++i) z[i] = usable ? r.lambda[m + i] : nan;
-        if (iterations) *iterations = Int(r.iterations);
-        switch (r.status) {
-            case Status::Infeasible: return int(ABSP_INCOMPATIBLE);
-            case Status::NotPositiveDefinite: return int(ABSP_NOT_POSITIVE_DEFINITE);
-            case Status::IterationLimit: return int(ABSP_NOT_CONVERGED);
-            default: break;
-        }
-        // Data near the limits of double precision can overflow on the way: comparisons with NaN are
-        // false, and the solver would take that for "no constraint is violated".
-        return all_finite(r.x) && all_finite(r.lambda) ? int(ABSP_OK) : int(ABSP_NOT_CONVERGED);
+        return report_qp(r, n, m, k, x, y, z, iterations);
     });
 }
+
+struct absp_dqp_sequence {
+    Int n = 0, m = 0, k = 0;
+    std::unique_ptr<absla::QpSequence> programs;       // it can be used also after an interrupted call
+};
+
+int absp_dqp_create(absp_int n, absp_int m, absp_int k, const double* G, absp_int ldg, const double* A, absp_int lda,
+                    const double* C, absp_int ldc, double tol, double dep_tol, absp_int max_iter,
+                    absp_dqp_sequence** sequence) {
+    return guarded([&] {
+        require(n >= 0, 1, "n must be >= 0");
+        require(m >= 0, 2, "m must be >= 0");
+        require(k >= 0, 3, "k must be >= 0");
+        require(sequence != nullptr, 13, "sequence is NULL");
+        *sequence = nullptr;
+        check_ld(ldg, n, 5, "ldg must be >= max(1,n)");
+        check_ld(lda, m, 7, "lda must be >= max(1,m)");
+        check_ld(ldc, k, 9, "ldc must be >= max(1,k)");
+        check_input(G, n, n, ldg, 4, "G is NULL or contains NaN or infinity");
+        check_input(A, m, n, lda, 6, "A is NULL or contains NaN or infinity");
+        check_input(C, k, n, ldc, 8, "C is NULL or contains NaN or infinity");
+        require(!std::isnan(tol), 10, "tol is NaN");
+        require(!std::isnan(dep_tol), 11, "dep_tol is NaN");
+        const absla::Vector zero(static_cast<std::size_t>(std::max(m, k)), 0.0);     // b and d come later
+        auto s = std::make_unique<absp_dqp_sequence>();
+        s->n = n, s->m = m, s->k = k;
+        absla::QpOptions opt;
+        if (tol > 0) opt.tol = tol;
+        opt.dep_tol = one_by_one_tol(dep_tol);
+        if (max_iter > 0) opt.max_iter = static_cast<std::size_t>(max_iter);
+        try {
+            s->programs = std::make_unique<absla::QpSequence>(
+                to_rows(n, n, G, ldg), constraint_rows(n, m, k, A, lda, zero.data(), C, ldc, zero.data()), opt);
+        } catch (const std::domain_error&) {
+            return int(ABSP_NOT_POSITIVE_DEFINITE);
+        }
+        *sequence = s.release();
+        return int(ABSP_OK);
+    });
+}
+
+int absp_dqp_next(absp_dqp_sequence* sequence, const double* g, const double* b, const double* d, double* x, double* y,
+                  double* z, absp_int* iterations) {
+    return guarded([&] {
+        require(sequence != nullptr, 1, "sequence is NULL");
+        const Int n = sequence->n, m = sequence->m, k = sequence->k;
+        check_input(g, n, 1, n, 2, "g is NULL or contains NaN or infinity");
+        check_input(b, m, 1, m, 3, "b is NULL or contains NaN or infinity");
+        check_input(d, k, 1, k, 4, "d is NULL or contains NaN or infinity");
+        check_output(x, n, 1, 5, "x is NULL");
+        absla::Vector h(static_cast<std::size_t>(n)), rhs(static_cast<std::size_t>(m + k));
+        for (Int j = 0; j < n; ++j) h[j] = -g[j];
+        for (Int i = 0; i < m; ++i) rhs[i] = b[i];
+        for (Int i = 0; i < k; ++i) rhs[m + i] = -d[i];
+        return report_qp(sequence->programs->solve(h, rhs), n, m, k, x, y, z, iterations);
+    });
+}
+
+void absp_dqp_free(absp_dqp_sequence* sequence) { delete sequence; }
 
 int absp_dfeasible(absp_int n, absp_int m, absp_int k, const double* A, absp_int lda, const double* b,
                    const double* C, absp_int ldc, const double* d, double tol, double dep_tol, absp_int max_iter,

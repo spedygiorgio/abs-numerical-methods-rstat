@@ -79,7 +79,7 @@ as_stored <- function(method, restart, reorthogonalize) {
 #' is corrected against all the previous ones. `"cg"` with `reorthogonalize = TRUE` has a similar effect at a
 #' lower cost.
 #'
-#' `"fridman"` (Fridman's method, in the stable form of Freund) is meant for symmetric matrices with eigenvalues of both
+#' `"fridman"` (Fridman's method, computed in the same way as SYMMLQ) is meant for symmetric matrices with eigenvalues of both
 #' signs. It reduces the error at every step; the residual may grow for a while. `"bicg"` (biconjugate gradients) can
 #' stop on a division by zero: then try `"gmres"` or `"lsqr"`.
 #'

@@ -153,3 +153,55 @@ test_that("lp: the proofs that there is no solution are those of the documentati
   expect_equal(e$result$x, c(1, 1, 0))
   expect_true(is.nan(e$result$y) && e$result$objective == -Inf)
 })
+
+test_that("qp_sequence: the answers of qp, with fewer steps", {
+  set.seed(11)
+  p <- random_problem()
+  colnames(p$G) <- paste0("x", 1:25)
+  q <- absp_qp_sequence(p$G, p$A, p$C)
+  steps <- c(sequence = 0, scratch = 0)
+  for (i in 1:20) {
+    r <- q$solve(p$g, p$b, p$d)
+    s <- absp_qp(p$G, p$g, p$A, p$b, p$C, p$d)
+    for (name in c("x", "y", "z")) expect_close(r[[name]], s[[name]], 1e-8)
+    expect_named(r$x, colnames(p$G))
+    if (i == 1) expect_identical(r$iterations, s$iterations) else steps <- steps + c(r$iterations, s$iterations)
+    p$g <- p$g + 0.1 * rnorm(25)
+    p$b <- p$b + 0.001 * rnorm(length(p$b))
+    p$d <- p$d + 0.001 * rnorm(length(p$d))
+  }
+  expect_lt(steps[["sequence"]], steps[["scratch"]] / 3)
+  expect_output(print(q), sprintf("25 unknowns, %d equations, %d inequalities", nrow(p$A), nrow(p$C)))
+})
+
+test_that("qp_sequence: usable after a failure, wrong arguments", {
+  q <- absp_qp_sequence(diag(1), C = rbind(1, -1))
+  expect_close(q$solve(5, d = c(1, 0))$x, 1, 1e-12)
+  e <- error_of(q$solve(0, d = c(1, -3)))
+  expect_s3_class(e, "absp_incompatible")
+  expect_null(e$result)
+  expect_close(q$solve(-5, d = c(1, 0))$x, 0, 1e-12)
+  expect_error(q$solve(0, d = c(1, NaN)), "d contains")
+  expect_error(q$solve(0), "d is required")
+  expect_error(q$solve(0, 1, c(1, 0)), "b must have 0 elements")
+
+  r <- absp_qp_sequence(diag(c(2, 4)))$solve(c(2, 4))
+  expect_close(r$x, c(1, 1), 1e-14)
+  expect_length(c(r$y, r$z), 0)
+
+  set.seed(7)
+  p <- random_problem()
+  e <- error_of(absp_qp_sequence(p$G, p$A, p$C, max_iter = 2)$solve(p$g, p$b, p$d))
+  expect_s3_class(e, "absp_not_converged")
+  expect_length(e$result$x, 25)
+
+  expect_error(absp_qp_sequence(diag(c(1, 0))), class = "absp_not_positive_definite")
+  expect_error(absp_qp_sequence(diag(2), C = t(c(1, 1, 1))), "C must have 2 columns")
+  expect_error(absp_qp_sequence(diag(2), tol = 0), "tol")
+  expect_error(absp_qp_sequence(diag(2), max_iter = 0), "max_iter")
+
+  # The address of the C object does not survive a copy to disk.
+  file <- tempfile()
+  saveRDS(q, file)
+  expect_error(readRDS(file)$solve(0, d = c(1, 0)), "create it again")
+})

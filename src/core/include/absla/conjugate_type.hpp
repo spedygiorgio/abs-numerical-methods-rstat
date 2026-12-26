@@ -90,72 +90,127 @@ struct Iteration {
 //
 //   FridmanForm::Original    e^T p_i = r^T p_{i-1}, because p_i = A p_{i-1} - (combination of the previous directions) and
 //                            e is orthogonal to those.  With rounding errors it soon no longer is, and the method stops converging.
-//   FridmanForm::Stabilised  (Freund 1983, "STOD")  together with p_i keep q_i, with p_i = A q_i.  Then e^T p_i = r^T q_i
-//                            whatever happened before, and each step reduces the error up to its own rounding.
+//   FridmanForm::Stabilised  the same points from the Lanczos vectors v_1, v_2, ... that start from b.  They reduce A to a tridiagonal
+//                            matrix T, and plane rotations reduce T to a lower triangular one: the rotated vectors are the p_i, up to the
+//                            sign, and the steps along them solve the triangular system.  It is the method SYMMLQ (Paige, Saunders 1975):
+//                            Fletcher (1976) observed that the two generate the same points.
 //
-// The book writes the stabilised form for q_i alone, so that A^2 q_i and A^3 q_i appear.  Here q_i obeys the same
-// recurrence as p_i, and both forms cost ONE product with A.  Both are scaled to ||p_i|| = 1: in the book the lengths grow
-// or shrink like the powers of A, and overflow after some hundred steps.
+// The book recommends another remedy, the form STOD of Freund (1983): together with p_i keep q_i, with p_i = A q_i, so that e^T p_i = r^T q_i.
+// It was used here at first.  But the rounding errors of the q_i obey a recurrence whose solutions can grow without bound: on 150 of 654 runs with
+// matrices of the SuiteSparse collection the iteration, continued past the accuracy it could reach, ended in overflow, and with an incomplete
+// factorization as preconditioner it often did so before reaching a useful accuracy (docs/CONJUGATE_TYPE.md).
 //
-// opt.reorthogonalize (with reorth_vectors, reorth_first): each p_i is made orthogonal to the previous ones, as the ABS form does
-// through H_i = I - sum p_j p_j^T, and q_i follows.  The number of steps is then at most n, up to rounding.  The original step stays
+// Both forms cost ONE product with A for each step, and one at the start.  The residual is updated with A p_i, so that the stopping test does not
+// rest on the formulas of the triangular system.
+//
+// opt.reorthogonalize (with reorth_vectors, reorth_first): each Lanczos vector (original form: each p_i) is made orthogonal to the previous
+// ones, as the ABS form does through H_i = I - sum p_j p_j^T.  The number of steps is then at most n, up to rounding.  The original step stays
 // inaccurate even so, because the error made in r^T p_{i-1} is divided by a number that can be small: orthogonality alone is not enough.
-// Memory: 7 n numbers, plus 2 n (original form: n) for each step kept for the re-orthogonalisation.
+// Memory: 8 n numbers (original form: 5 n), plus n for each step kept for the re-orthogonalisation.
 // =====================================================================================================================
 enum class FridmanForm { Original, Stabilised };
 
+namespace detail_krylov {
+
 template <class Op>
-IterativeResult fridman(const Op& A, const Vector& b, IterativeOptions opt = {}, FridmanForm form = FridmanForm::Stabilised) {
-    using namespace detail_krylov;
+IterativeResult fridman_original(const Op& A, const Vector& b, const IterativeOptions& opt) {
     const std::size_t n = A.cols;
-    Iteration I(form == FridmanForm::Original ? "Fridman (original)" : "Fridman", A.rows, n, b, opt);
-    const bool with_q = form == FridmanForm::Stabilised;
-    PreviousVectors previous(opt), previous_q(opt);
+    Iteration I("Fridman (original)", A.rows, n, b, opt);
+    PreviousVectors previous(opt);
     if (I.R.converged) return I.finish(0);
 
     // v = p_{i-1} (at first r_1), and v^T A p_i = beta.  All divided by ||A r_1||.
-    Vector v = scaled(I.r, 1.0 / I.nb), p = matvec(A, v);
+    Vector v = scaled(I.r, 1.0 / I.nb), p = matvec(A, v), p_old(n, 0.0);
     ++I.R.matvecs;
     double beta = norm(p);
-    if (I.unusable(beta, 0.0, "A b")) return I.finish(4 * n);
+    if (I.unusable(beta, 0.0, "A b")) return I.finish(5 * n);
     p = scaled(std::move(p), 1.0 / beta);
-    Vector q, q_old(with_q ? n : 0, 0.0), p_old(n, 0.0);
-    if (with_q) q = scaled(v, 1.0 / beta);     // p_1 = A q_1
     double link = 0.0;                         // coefficient of p_{i-1} in the recurrence: delta_1 = 0, then beta
 
     for (std::size_t it = 1; it <= I.max_iter; ++it) {
         Vector next = matvec(A, p);            // A p_i, which becomes p_{i+1}
         ++I.R.matvecs;
-        const double alpha = with_q ? dot(q, I.r) : dot(v, I.r) / beta;
-        if (I.step(it, alpha, p, next)) break;
-        const double tau = dot(p, next), size = norm(next);
-        axpy(-tau, p, next);                                                       // (8.8)
+        if (I.step(it, dot(v, I.r) / beta, p, next)) break;
+        const double size = norm(next);
+        axpy(-dot(p, next), p, next);                                              // (8.8)
         axpy(-link, p_old, next);
-        if (with_q)                            // the same combination: q_{i+1} = p_i - tau q_i - link q_{i-1}
-            for (std::size_t k = 0; k < n; ++k) q_old[k] = p[k] - tau * q[k] - link * q_old[k];
         if (opt.reorthogonalize) {
             previous.keep(p);
-            if (with_q) {
-                previous_q.keep(q);
-                previous.remove(next, previous_q, q_old);
-            } else {
-                previous.remove(next);
-            }
+            previous.remove(next);
         }
         beta = norm(next);
         if (!(beta > opt.dep_tol * size)) { I.R.message = "Krylov space exhausted"; break; }
-        next = scaled(std::move(next), 1.0 / beta);
-        if (with_q) {
-            std::swap(q, q_old);
-            q = scaled(std::move(q), 1.0 / beta);
-        } else {
-            v = p;
-        }
+        v = p;
         p_old = std::move(p);
-        p = std::move(next);
+        p = scaled(std::move(next), 1.0 / beta);
         link = beta;
     }
-    return I.finish(7 * n + previous.memory_doubles() + previous_q.memory_doubles());
+    return I.finish(5 * n + previous.memory_doubles());
+}
+
+template <class Op>
+IterativeResult fridman_stabilised(const Op& A, const Vector& b, const IterativeOptions& opt) {
+    const std::size_t n = A.cols;
+    Iteration I("Fridman", A.rows, n, b, opt);
+    PreviousVectors previous(opt);
+    if (I.R.converged) return I.finish(0);
+
+    // v = v_i, the current Lanczos vector; z = beta v_{i+1}, the next one before the division by its norm.
+    Vector v = scaled(b, 1.0 / I.nb), v_old(n, 0.0), z = matvec(A, v);
+    ++I.R.matvecs;
+    Vector w = v, Aw = z;                      // the last column of the rotated basis, which the next rotation completes to p_i; and A w
+    Vector p(n), Ap(n);
+    double beta = 0.0, size = 0.0;
+    // z = A v  ->  A v - alpha v - beta v_old; returns alpha and updates beta, size.
+    const auto orthogonalise = [&] {
+        size = norm(z);
+        const double alpha = dot(v, z);
+        axpy(-alpha, v, z);
+        axpy(-beta, v_old, z);
+        if (opt.reorthogonalize) {
+            previous.keep(v);
+            previous.remove(z);
+        }
+        beta = norm(z);
+        return alpha;
+    };
+    // Row i of T has beta_i, alpha_i, beta_{i+1}.  Rotation i removes beta_{i+1} from it; diagonal and below are what it finds
+    // in rows i and i+1 of column i, as left by the rotations before.  (rhs, rhs_next) are entries i and i+1 of the right-hand
+    // side ||b|| e_1, less the columns already solved.
+    double diagonal = orthogonalise(), below = beta, rhs = I.nb, rhs_next = 0.0;
+
+    for (std::size_t it = 1; it <= I.max_iter; ++it) {
+        if (!(beta > opt.dep_tol * size)) {
+            // The Krylov space is invariant: T ends here, and nothing is left to remove.  The last step gives the solution, if there is one.
+            if (I.unusable(diagonal, size, "last pivot of T")) break;
+            if (!I.step(it, -rhs / diagonal, w, Aw)) I.R.message = "Krylov space exhausted";
+            break;
+        }
+        const double gamma = std::hypot(diagonal, beta), c = diagonal / gamma, s = beta / gamma, zeta = rhs / gamma;
+        std::swap(v_old, v);
+        for (std::size_t k = 0; k < n; ++k) v[k] = z[k] / beta;
+        z = matvec(A, v);
+        ++I.R.matvecs;
+        for (std::size_t k = 0; k < n; ++k) {
+            p[k] = c * w[k] + s * v[k], Ap[k] = c * Aw[k] + s * z[k];
+            w[k] = s * w[k] - c * v[k], Aw[k] = s * Aw[k] - c * z[k];
+        }
+        if (I.step(it, -zeta, p, Ap)) break;
+        const double alpha = orthogonalise();
+        // Column i of the triangular matrix below its diagonal: delta in row i+1, s beta in row i+2.
+        const double delta = c * below + s * alpha;
+        diagonal = s * below - c * alpha;
+        below = -c * beta;
+        rhs = rhs_next - delta * zeta;
+        rhs_next = -s * beta * zeta;
+    }
+    return I.finish(8 * n + previous.memory_doubles());
+}
+}  // namespace detail_krylov
+
+template <class Op>
+IterativeResult fridman(const Op& A, const Vector& b, IterativeOptions opt = {}, FridmanForm form = FridmanForm::Stabilised) {
+    return form == FridmanForm::Original ? detail_krylov::fridman_original(A, b, opt) : detail_krylov::fridman_stabilised(A, b, opt);
 }
 
 // =====================================================================================================================

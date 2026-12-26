@@ -197,6 +197,43 @@ static SEXP bind_qp(SEXP G, SEXP g, SEXP A, SEXP b, SEXP C, SEXP d, SEXP tol, SE
     return list;
 }
 
+/* Called by R when the sequence is no longer reachable. */
+static void release_qp_sequence(SEXP pointer) {
+    absp_dqp_free((absp_dqp_sequence *)R_ExternalPtrAddr(pointer));
+    R_ClearExternalPtr(pointer);
+}
+
+static SEXP bind_qp_create(SEXP G, SEXP A, SEXP C, SEXP tol, SEXP dep_tol, SEXP max_iter) {
+    const int n = nrows(G), m = nrows(A), k = nrows(C);
+    /* The R object comes first: if R runs out of memory there is nothing to release yet. */
+    SEXP pointer = PROTECT(R_MakeExternalPtr(NULL, R_NilValue, R_NilValue));
+    R_RegisterCFinalizerEx(pointer, release_qp_sequence, TRUE);
+    absp_dqp_sequence *sequence = NULL;
+    const int status = absp_dqp_create(n, m, k, REAL(G), leading(n), REAL(A), leading(m), REAL(C), leading(k),
+                                       asReal(tol), asReal(dep_tol), asInteger(max_iter), &sequence);
+    if (status == ABSP_OK) R_SetExternalPtrAddr(pointer, sequence);
+    const char *names[] = {"pointer", NULL};
+    SEXP results[] = {pointer};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(1);
+    return list;
+}
+
+static SEXP bind_qp_next(SEXP pointer, SEXP g, SEXP b, SEXP d) {
+    absp_dqp_sequence *sequence = (absp_dqp_sequence *)R_ExternalPtrAddr(pointer);
+    /* The address is lost when a session is saved and loaded again. */
+    if (!sequence) error("this sequence was saved or copied from another R session, and cannot be used: create it again");
+    SEXP x = PROTECT(nan_vector(length(g))), y = PROTECT(nan_vector(length(b))), z = PROTECT(nan_vector(length(d)));
+    absp_int iterations = 0;
+    const int status = absp_dqp_next(sequence, REAL(g), REAL(b), REAL(d), REAL(x), REAL(y), REAL(z), &iterations);
+    const char *names[] = {"x", "y", "z", "iterations", NULL};
+    SEXP iterations_r = PROTECT(count(iterations));
+    SEXP results[] = {x, y, z, iterations_r};
+    SEXP list = answer(status, names, results);
+    UNPROTECT(4);
+    return list;
+}
+
 static SEXP bind_feasible(SEXP A, SEXP b, SEXP C, SEXP d, SEXP tol, SEXP dep_tol, SEXP max_iter) {
     const int n = ncols(A), m = nrows(A), k = nrows(C);
     SEXP x = PROTECT(nan_vector(n)), y = PROTECT(nan_vector(m)), z = PROTECT(nan_vector(k));
@@ -814,6 +851,8 @@ static const R_CallMethodDef entries[] = {
     ENTRY(bind_nullspace, 3),
     ENTRY(bind_kkt, 6),
     ENTRY(bind_qp, 9),
+    ENTRY(bind_qp_create, 6),
+    ENTRY(bind_qp_next, 4),
     ENTRY(bind_feasible, 7),
     ENTRY(bind_lp, 6),
     ENTRY(bind_stochastic, 9),
