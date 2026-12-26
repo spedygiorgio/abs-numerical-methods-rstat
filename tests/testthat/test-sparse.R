@@ -107,6 +107,17 @@ test_that("least squares and minimum norm", {
   }
 })
 
+test_that("ABS Craig reaches the tolerance on an ill-conditioned matrix", {
+  # Singular values from 1 to 1e-8.
+  set.seed(1)
+  U <- qr.Q(qr(matrix(rnorm(60 * 60), 60)))
+  V <- qr.Q(qr(matrix(rnorm(90 * 60), 90)))
+  A <- U %*% (10^seq(0, -8, length.out = 60) * t(V))
+  r <- absp_krylov(A, A %*% (V %*% rnorm(60)), "abs-craig", tol = 1e-12)
+  expect_lte(r$residual, 1e-11)
+  expect_lt(r$iterations, 120)
+})
+
 test_that("reorthogonalisation saves iterations on an ill-conditioned matrix", {
   A <- diag(10^seq(-6, 0, length.out = 60))
   b <- rep(1, 60)

@@ -6,6 +6,8 @@
   result still be given as good, also depending on the processor. Now the result is right, or the error is `absp_not_converged`.
 * `absp_krylov()`: two new methods that store no vectors, `"fridman"` for symmetric matrices, also indefinite, and `"bicg"` for
   any square matrix.
+* `absp_krylov()` with `"abs-craig"`: far more reliable on ill-conditioned systems, thanks to a second projection where rounding
+  errors require it (Abaffy 2016, 2017; Abaffy and Moriggia 2024).
 * `absp_nonlinear_lstsq()`: a solution where the residuals are zero up to rounding, but not below 1e-14 because their terms are large, is now
   reported as converged.
 * `absp_banded_solve()`: band matrices of any shape and rank, also with some full rows and columns at the end. `absp_banded_rows()`: the

@@ -56,6 +56,18 @@ struct LowRankAbaffian {
         }
         return y;
     }
+    // The same, and  removed = sum_j weight_j c_j^2  over the coefficients c_j found: see abs_krylov in krylov.hpp.
+    Vector apply_transpose(const Vector& q, const std::vector<double>& weight, double& removed) const {
+        Vector y = q;
+        removed = 0.0;
+        for (std::size_t j = S.size(); j-- > 0;) {
+            const double c = dot(S[j], y);
+            removed += weight[j] * c * c;
+            if (c != 0.0)
+                for (std::size_t k = 0; k < n; ++k) y[k] -= c * G[j][k];
+        }
+        return y;
+    }
     // Numbers stored (to compare with n * n for the dense form).
     std::size_t memory_doubles() const { return 2 * n * S.size(); }
     // The general solution of A x = b is  x + H^T q  for any q.
@@ -87,6 +99,7 @@ struct LimitedMemoryResult {
     std::size_t failed_step = 0;
     bool breakdown = false;
     std::string message;
+    std::size_t reprojected = 0;      // products repeated by the adaptive rule (Options::reproject_kappa)
     LowRankAbaffian H;                // the final Abaffian, 2 n rank numbers
 };
 
@@ -97,6 +110,9 @@ inline LimitedMemoryResult solve_limited_memory(const Matrix& A, const Vector& b
     if (b.size() != m) throw std::invalid_argument("absla::solve_limited_memory: size of b != rows of A");
     if (!prm.z) throw std::invalid_argument("absla::solve_limited_memory: parameter z is required");
     if (prm.H1.rows != 0) throw std::invalid_argument("absla::solve_limited_memory: needs H_1 = I");
+    detail::check_kappa(opt.reproject_kappa);
+    const bool adaptive = opt.reproject_kappa > 0.0;
+    if (adaptive) opt.reprojections = 0;
     if (prm.on_start) prm.on_start();
 
     LimitedMemoryResult res;
@@ -108,14 +124,23 @@ inline LimitedMemoryResult solve_limited_memory(const Matrix& A, const Vector& b
     const Vector none;
     Vector r, v, u, s, p, z, w;
 
+    const auto square = [](const Vector& y) { return dot(y, y); };
     auto Hmul = [&](const Vector& q) {
         Vector y = res.H.apply(q);
         for (int t = 0; t < opt.reprojections; ++t) y = res.H.apply(y);
+        if (adaptive) {
+            const auto again = [&](const Vector& in) { return res.H.apply(in); };
+            res.reprojected += detail::twice_is_enough(opt.reproject_kappa, dot(q, q), y, again, square, true);
+        }
         return y;
     };
-    auto HTmul = [&](const Vector& q) {
+    auto HTmul = [&](const Vector& q, const std::function<double(const Vector&)>& mu, bool zero) {   // as in solve_generic
         Vector y = res.H.apply_transpose(q);
         for (int t = 0; t < opt.reprojections; ++t) y = res.H.apply_transpose(y);
+        if (adaptive) {
+            const auto again = [&](const Vector& in) { return res.H.apply_transpose(in); };
+            res.reprojected += detail::twice_is_enough(opt.reproject_kappa, mu(q), y, again, mu, zero);
+        }
         return y;
     };
 
@@ -127,7 +152,11 @@ inline LimitedMemoryResult solve_limited_memory(const Matrix& A, const Vector& b
         s.clear(); p.clear();
         if (prm.v_depends_on_p) {
             z = prm.z(State{step, res.rank, A, b, noH, res.x, prm.uses_residual ? r : none, none, none});
-            p = HTmul(z);
+            const auto energy = [&](const Vector& y) {      // v(q)^T A q, as in solve_generic
+                const Vector vy = prm.v(State{step, res.rank, A, b, noH, res.x, prm.uses_residual ? r : none, none, y});
+                return std::fabs(dot(vy, matvec(A, y)));
+            };
+            p = HTmul(z, energy, true);
             v = prm.v(State{step, res.rank, A, b, noH, res.x, prm.uses_residual ? r : none, none, p});
         } else {
             v = prm.v ? prm.v(State{step, res.rank, A, b, noH, res.x, prm.uses_residual ? r : none, none, none}) : unit(m, step);
@@ -142,7 +171,7 @@ inline LimitedMemoryResult solve_limited_memory(const Matrix& A, const Vector& b
         }
         if (!prm.v_depends_on_p) {
             z = prm.z(State{step, res.rank, A, b, noH, res.x, prm.uses_residual ? r : none, s, none});
-            p = HTmul(z);
+            p = HTmul(z, square, false);
         }
         const double up = dot(u, p);
         if (!detail::usable_denominator(up, nu * norm(p))) {
@@ -153,7 +182,7 @@ inline LimitedMemoryResult solve_limited_memory(const Matrix& A, const Vector& b
         for (std::size_t c = 0; c < n; ++c) res.x[c] -= alpha * p[c];
         largest_x = std::max(largest_x, norm(res.x));
         w = prm.w ? prm.w(State{step, res.rank, A, b, noH, res.x, prm.uses_residual ? r : none, s, p}) : z;
-        Vector g = HTmul(w);                          // g = H^T w / (w^T s)
+        Vector g = w == z ? p : HTmul(w, square, false);                          // g = H^T w / (w^T s)
         const double ws = dot(w, s);
         if (!detail::usable_denominator(ws, norm(w) * ns)) {
             res.breakdown = true; res.failed_step = step;

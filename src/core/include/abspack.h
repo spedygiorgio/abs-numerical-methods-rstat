@@ -501,7 +501,7 @@ enum {
     ABSP_ABS_CG = 4,     /* as ABSP_CG; 1 product */
     ABSP_ABS_GMRES = 5,  /* as ABSP_GMRES; 2 products */
     ABSP_ABS_LSQR = 6,   /* as ABSP_LSQR; 3 products */
-    ABSP_ABS_CRAIG = 7,  /* as ABSP_CRAIG; 3 products */
+    ABSP_ABS_CRAIG = 7,  /* as ABSP_CRAIG; 3 products, 4 in the iterations that need a second projection */
     ABSP_FRIDMAN = 8,    /* A symmetric, also indefinite; 1 product, no vectors stored (from version 2.3) */
     ABSP_BICG = 9        /* A square; 2 products, no vectors stored (from version 2.3) */
 };

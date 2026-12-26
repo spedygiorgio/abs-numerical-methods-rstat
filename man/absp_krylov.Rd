@@ -62,7 +62,7 @@ only to multiply vectors, and can be replaced by a function.
    \code{"abs-cg"} \tab as \code{"cg"} \tab 1 \tab 2 per iteration \cr
    \code{"abs-gmres"} \tab as \code{"gmres"} \tab 2 \tab 2 per iteration \cr
    \code{"abs-lsqr"} \tab as \code{"lsqr"} \tab 3 \tab 2 per iteration \cr
-   \code{"abs-craig"} \tab as \code{"craig"} \tab 3 \tab 4 per iteration \cr
+   \code{"abs-craig"} \tab as \code{"craig"} \tab 3 or 4 \tab 4 per iteration \cr
    \code{"fridman"} \tab \code{A} symmetric, also indefinite \tab 1 \tab none \cr
    \code{"bicg"} \tab \code{A} square \tab 2 \tab none \cr
 }
