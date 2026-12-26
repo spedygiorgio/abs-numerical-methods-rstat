@@ -8,6 +8,9 @@
   any square matrix.
 * `absp_nonlinear_lstsq()`: a solution where the residuals are zero up to rounding, but not below 1e-14 because their terms are large, is now
   reported as converged.
+* `absp_banded_solve()`: band matrices of any shape and rank, also with some full rows and columns at the end. `absp_banded_rows()`: the
+  same with the rows computed one at a time by a function and never stored, for matrices full below the diagonal.
+* `absp_sparse_lstsq()` and `absp_sparse_minnorm()`: least squares and minimum norm for band and staircase matrices of any rank.
 * C library 2.3.0, not yet released.
 
 # abspack 2.2.0

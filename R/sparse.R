@@ -41,6 +41,54 @@ absp_sparse_solve <- function(A, b, pivoting = "sparse", dep_tol = NULL, res_tol
   result
 }
 
+#' Least squares and minimum norm for band and staircase matrices
+#'
+#' For a sparse matrix whose nonzeros are close together, as in band matrices, splines and difference equations.
+#' `absp_sparse_lstsq()` minimises `||A x - b||`; of all the solutions it returns the one of minimum norm.
+#' `absp_sparse_minnorm()` gives the `x` of minimum norm among those with `A x = b`. Any shape and rank.
+#'
+#' The method is a QR factorisation by rows (for the minimum norm, of the transposed matrix), without iterations. If `w` is the
+#' distance between the first and the last nonzero of a row, it needs about `m w^2` operations and `n w` numbers of
+#' memory. For least squares the rows can be in any order, for the minimum norm the columns. Any pattern is accepted, but if
+#' the nonzeros are far apart the cost is that of a dense matrix: then see [absp_krylov()].
+#'
+#' @inheritParams absp_sparse_solve
+#' @param dep_tol A column (for the minimum norm, a row) is a combination of the previous ones if its new part is below
+#'   `dep_tol` times its size. The default is `1e-11`.
+#' @param res_tol As in [absp_solve()].
+#' @return A list with elements
+#'   \item{x}{the solution; it takes the names of the columns of `A`}
+#'   \item{rank}{numerical rank of `A`}
+#'   \item{residual}{only `absp_sparse_lstsq()`: `||A x - b||`}
+#' @section Errors:
+#' `absp_incompatible`: for `absp_sparse_minnorm()`, no `x` satisfies all the equations. See [absp_errors].
+#' @examples
+#' # A piecewise linear function with nodes 1, ..., 5 through 30 points
+#' t <- seq(1, 5, length.out = 30)
+#' A <- pmax(1 - abs(outer(t, 1:5, "-")), 0)
+#' absp_sparse_lstsq(A, sin(t))
+#'
+#' # x1 + x2 = 3, x2 + x3 = 3
+#' absp_sparse_minnorm(rbind(c(1, 1, 0), c(0, 1, 1)), c(3, 3))$x
+#' @export
+absp_sparse_lstsq <- function(A, b, dep_tol = NULL) {
+  A <- as_rows(A, "A")
+  b <- as_real_vector(b, "b", A$m)
+  answer <- .Call(bind_sparse_lstsq, A, b, as_tolerance(dep_tol, "dep_tol"))
+  check_status(answer, NULL)
+  list(x = with_names(answer$x, A$names), rank = answer$rank, residual = answer$residual)
+}
+
+#' @rdname absp_sparse_lstsq
+#' @export
+absp_sparse_minnorm <- function(A, b, dep_tol = NULL, res_tol = NULL) {
+  A <- as_rows(A, "A")
+  b <- as_real_vector(b, "b", A$m)
+  answer <- .Call(bind_sparse_minnorm, A, b, as_tolerance(dep_tol, "dep_tol"), as_tolerance(res_tol, "res_tol"))
+  check_status(answer, NULL)
+  list(x = with_names(answer$x, A$names), rank = answer$rank)
+}
+
 # The argument `restart` of the C function, which has two meanings: for "cg", "craig" and "fridman" it is the number of
 # residuals ("fridman": directions) to correct against, -1 for all of them.
 as_stored <- function(method, restart, reorthogonalize) {

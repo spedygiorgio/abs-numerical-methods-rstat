@@ -14,6 +14,8 @@
 #' | [absp_lp()] | linear programming |
 #' | [absp_stochastic()] | the law of the solution of a system with a random right-hand side |
 #' | [absp_sparse_solve()] | `A x = b` for a sparse matrix of any shape and rank |
+#' | [absp_sparse_lstsq()], [absp_sparse_minnorm()] | least squares and minimum norm for band and staircase matrices |
+#' | [absp_banded_solve()], [absp_banded_rows()] | `A x = b` for a band matrix, also with full rows and columns at the end |
 #' | [absp_krylov()] | iterative methods: CG, GMRES, LSQR, Craig and their ABS forms |
 #' | [absp_sparse_kkt()] | sparse quadratic programming with few equality constraints |
 #' | [absp_minimize()] | minimum of a smooth function under linear constraints |
