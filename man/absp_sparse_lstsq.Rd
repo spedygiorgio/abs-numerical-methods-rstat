@@ -44,7 +44,7 @@ the nonzeros are far apart the cost is that of a dense matrix: then see \code{\l
 \examples{
 # A piecewise linear function with nodes 1, ..., 5 through 30 points
 t <- seq(1, 5, length.out = 30)
-A <- pmax(0, 1 - abs(outer(t, 1:5, "-")))
+A <- pmax(1 - abs(outer(t, 1:5, "-")), 0)
 absp_sparse_lstsq(A, sin(t))
 
 # x1 + x2 = 3, x2 + x3 = 3
